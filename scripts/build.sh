@@ -20,7 +20,7 @@ cp "$ROOT/Sources/Search.swift" "$BUILD/search-src/main.swift"
 cp "$ROOT/Sources/Indexer.swift" "$BUILD/indexer-src/main.swift"
 for ARCH in arm64 x86_64; do
   xcrun swiftc -O -sdk "$SDK" -target "$ARCH-apple-macos12.0" -module-cache-path "$CACHE" "$ROOT/Sources/SharedSources.swift" "$ROOT/Sources/ContentSearch.swift" "$BUILD/search-src/main.swift" -o "$BUILD/Search-$ARCH" -framework Cocoa -framework Quartz -framework Carbon -lsqlite3
-  xcrun swiftc -O -sdk "$SDK" -target "$ARCH-apple-macos12.0" -module-cache-path "$CACHE" "$ROOT/Sources/SharedSources.swift" "$BUILD/indexer-src/main.swift" -o "$BUILD/Indexer-$ARCH"
+  xcrun swiftc -O -sdk "$SDK" -target "$ARCH-apple-macos12.0" -module-cache-path "$CACHE" "$ROOT/Sources/SharedSources.swift" "$BUILD/indexer-src/main.swift" -o "$BUILD/Indexer-$ARCH" -framework PDFKit
 done
 xcrun lipo -create "$BUILD/Search-arm64" "$BUILD/Search-x86_64" -output "$APP/Contents/MacOS/ShareSearch"
 xcrun lipo -create "$BUILD/Indexer-arm64" "$BUILD/Indexer-x86_64" -output "$APP/Contents/Resources/Indexer"

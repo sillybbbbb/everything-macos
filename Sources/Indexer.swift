@@ -1,11 +1,28 @@
 import Foundation
 import Darwin
 import CryptoKit
+import PDFKit
 
 let fm = FileManager.default
 if CommandLine.arguments.contains("--content-mounts") {
     let pairs = SharedSources.mounted().map { [$0.root, $0.id] }
     if let bytes = try? JSONSerialization.data(withJSONObject: pairs), let text = String(data: bytes, encoding: .utf8) { print(text) }
+    exit(0)
+}
+if let idx = CommandLine.arguments.firstIndex(of: "--extract-pdf"), idx + 1 < CommandLine.arguments.count {
+    let url = URL(fileURLWithPath: CommandLine.arguments[idx + 1])
+    guard let doc = PDFDocument(url: url) else {
+        FileHandle.standardError.write(Data("无法读取 PDF 文件\n".utf8))
+        exit(1)
+    }
+    var pages = [String]()
+    pages.reserveCapacity(doc.pageCount)
+    for i in 0..<doc.pageCount {
+        if let text = doc.page(at: i)?.string, !text.isEmpty {
+            pages.append(text)
+        }
+    }
+    FileHandle.standardOutput.write(Data(pages.joined(separator: "\n").utf8))
     exit(0)
 }
 #if TESTING
@@ -58,7 +75,11 @@ for old in oldSources {
     guard let root = old["root"] as? String, !sources.contains(where: { ($0["root"] as? String) == root }) else { continue }
     sources.append(["name":old["name"] ?? URL(fileURLWithPath:root).lastPathComponent,"root":root,"id":id,"network":true,"offline":true])
 }
-let cache: Set<String> = [".cache", "Caches", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".npm", ".pnpm-store"]
+let cache: Set<String> = [
+    ".cache", "Caches", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".npm", ".pnpm-store", "node_modules", ".git", ".venv", "venv", ".build",
+    "DerivedData", ".gradle", ".tox", ".eggs", ".next", ".nuxt"
+]
 let excludes = ["Library", ".Trash", ".codex/plugins/cache", ".codex/tmp", ".swiftpm/cache"].map { home + "/" + $0 }
 let packages: Set<String> = ["app", "framework", "bundle", "photoslibrary", "photolibrary", "musiclibrary", "pvm"]
 var results = [[String:Any]]()

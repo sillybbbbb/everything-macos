@@ -19,6 +19,8 @@ class IndexerTest(unittest.TestCase):
         self.data = self.dir / 'data'
         (self.home / 'local.txt').write_text('a')
         (self.home / 'Library').mkdir(); (self.home / 'Library' / 'hidden.txt').write_text('x')
+        (self.home / 'node_modules').mkdir(); (self.home / 'node_modules' / 'pkg.js').write_text('x')
+        (self.home / '.git').mkdir(); (self.home / '.git' / 'HEAD').write_text('ref')
         (self.share / 'shared.txt').write_text('b')
     def run_index(self, mounts):
         env = os.environ.copy(); env.update(EVERYTHING_TEST_DATA=str(self.data), EVERYTHING_TEST_HOME=str(self.home), EVERYTHING_TEST_MOUNTS=json.dumps(mounts))
@@ -29,6 +31,8 @@ class IndexerTest(unittest.TestCase):
         first = self.run_index([[str(self.share), identity]])
         self.assertIn(str(self.home / 'local.txt'), first['paths'])
         self.assertNotIn(str(self.home / 'Library' / 'hidden.txt'), first['paths'])
+        self.assertNotIn(str(self.home / 'node_modules' / 'pkg.js'), first['paths'])
+        self.assertNotIn(str(self.home / '.git' / 'HEAD'), first['paths'])
         self.assertIn(str(self.share / 'shared.txt'), first['paths'])
         (self.share / 'shared.txt').unlink()
         offline = self.run_index([])

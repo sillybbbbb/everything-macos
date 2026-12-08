@@ -1,7 +1,7 @@
 import sys, os, json, sqlite3, time, tempfile, subprocess, fcntl, signal
 from pathlib import Path
 import content_extract
-EXT = {'.doc', '.docx', '.wps', '.xls', '.xlsx', '.et'}
+EXT = {'.doc', '.docx', '.wps', '.xls', '.xlsx', '.et', '.pdf', '.pptx', '.ppt', '.dps', '.txt', '.md', '.markdown'}
 
 def read(path, default):
     try:
@@ -26,6 +26,25 @@ def init(c):
     for name in ('method', 'warning', 'source_id'):
         if name not in cols:
             c.execute('ALTER TABLE docs ADD COLUMN ' + name + " TEXT DEFAULT ''")
+    c.execute("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)")
+    try:
+        c.execute("CREATE VIRTUAL TABLE IF NOT EXISTS docs_fts USING fts5(text, content='docs', content_rowid='rowid', tokenize='trigram')")
+        c.execute("""CREATE TRIGGER IF NOT EXISTS docs_ai AFTER INSERT ON docs BEGIN
+            INSERT INTO docs_fts(rowid, text) VALUES (new.rowid, new.text);
+        END""")
+        c.execute("""CREATE TRIGGER IF NOT EXISTS docs_ad AFTER DELETE ON docs BEGIN
+            INSERT INTO docs_fts(docs_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+        END""")
+        c.execute("""CREATE TRIGGER IF NOT EXISTS docs_au AFTER UPDATE ON docs BEGIN
+            INSERT INTO docs_fts(docs_fts, rowid, text) VALUES ('delete', old.rowid, old.text);
+            INSERT INTO docs_fts(rowid, text) VALUES (new.rowid, new.text);
+        END""")
+        row = c.execute("SELECT v FROM meta WHERE k='fts5_ready'").fetchone()
+        if not row or row[0] != '1':
+            c.execute("INSERT INTO docs_fts(docs_fts) VALUES('rebuild')")
+            c.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('fts5_ready', '1')")
+    except sqlite3.OperationalError:
+        pass
     c.commit()
 
 def worker_extract(path, tools):
@@ -43,7 +62,7 @@ def worker_extract(path, tools):
         raise RuntimeError(result['error'])
     return (result['text'], result['method'], result['warning'])
 
-def refresh(data, mounts, extract=worker_extract):
+def refresh(data, mounts, extract=worker_extract, helper=None):
     data = Path(data)
     data.mkdir(parents=True, exist_ok=True)
     with open(data / 'content-refresh.lock', 'a') as lock:
@@ -59,6 +78,10 @@ def refresh(data, mounts, extract=worker_extract):
                 raise RuntimeError('文件名索引未完成，保留已有正文')
             disabled = set(read(data / 'shared-selection.json', []))
             tools = read(data / 'content-tools.json', {})
+            if not isinstance(tools, dict):
+                tools = {}
+            if helper and 'indexer' not in tools:
+                tools['indexer'] = helper
             c = sqlite3.connect(data / 'content.sqlite3', timeout=30)
             c.execute('PRAGMA journal_mode=WAL')
             init(c)
@@ -108,8 +131,12 @@ def refresh(data, mounts, extract=worker_extract):
                             if network and (root, sid) not in mounts():
                                 raise RuntimeError('共享位置连接已变化')
                             (body, method, warning) = extract(path, tools)
+                            empty_allowed = method in ('直接读取 PDF (PDFKit)', '直接读取文本')
                             if not body.strip():
-                                raise ValueError('未提取到文字')
+                                if not empty_allowed:
+                                    raise ValueError('未提取到文字')
+                                body = ''
+                                warning = (warning + '；' if warning else '') + '未包含可提取文字'
                             after = os.stat(path)
                             if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
                                 raise RuntimeError('文件读取期间发生变化，将在下次刷新重试')
@@ -157,6 +184,6 @@ def main():
             return {(x[0], x[1]) for x in json.loads(raw)}
         except Exception:
             return set()
-    refresh(data, mounts)
+    refresh(data, mounts, helper=helper)
 if __name__ == '__main__':
     main()
