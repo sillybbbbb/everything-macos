@@ -24,5 +24,10 @@ for ARCH in arm64 x86_64; do
 done
 xcrun lipo -create "$BUILD/Search-arm64" "$BUILD/Search-x86_64" -output "$APP/Contents/MacOS/ShareSearch"
 xcrun lipo -create "$BUILD/Indexer-arm64" "$BUILD/Indexer-x86_64" -output "$APP/Contents/Resources/Indexer"
-codesign --force --deep --sign - "$APP"
-echo "已构建：$APP"
+if [ -z "${SIGN_IDENTITY+x}" ]; then
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development:/{print $2; exit}')"
+  SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+fi
+codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/Resources/Indexer"
+codesign --force --sign "$SIGN_IDENTITY" "$APP"
+echo "已构建：${APP}（签名：${SIGN_IDENTITY}）"

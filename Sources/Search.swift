@@ -47,6 +47,26 @@ final class PinyinConverter {
     }
 }
 
+struct IndexedFileMetadata: Decodable {
+    let directory: Bool?
+    let modified: Double?
+    let size: Double?
+}
+
+struct IndexedSourcePayload: Decodable {
+    let id: String?
+    let name: String?
+    let root: String?
+    let updated: String?
+    let paths: [String]?
+}
+
+struct IndexFilePayload: Decodable {
+    let updated: String?
+    let metadata: [String: IndexedFileMetadata]?
+    let sources: [IndexedSourcePayload]?
+}
+
 struct SearchEntry {
     let path: String
     let name: String
@@ -56,13 +76,34 @@ struct SearchEntry {
     let kind: SearchFileKind
     let modified: Double?
     let size: Double?
-    let pinyinFull: String
-    let pinyinInitials: String
+    var pinyinFull: String
+    var pinyinInitials: String
+    @inline(__always)
+    private static func splitPath(_ path: String) -> (parent: String, name: String) {
+        var end = path.endIndex
+        while end > path.startIndex {
+            let prev = path.index(before: end)
+            if path[prev] == "/" && prev != path.startIndex {
+                end = prev
+            } else {
+                break
+            }
+        }
+        let trimmed = path[..<end]
+        if let idx = trimmed.lastIndex(of: "/") {
+            let nameStart = trimmed.index(after: idx)
+            let name = String(trimmed[nameStart...])
+            let parent = idx == trimmed.startIndex ? "/" : String(trimmed[..<idx])
+            return (parent, name)
+        }
+        return ("", String(trimmed))
+    }
     init(path: String, metadata: [String: Any], source: String, pinyin: PinyinConverter? = nil) {
         self.path = path
-        name = (path as NSString).lastPathComponent
+        let parts = Self.splitPath(path)
+        name = parts.name
         lowerName = name.lowercased()
-        parent = (path as NSString).deletingLastPathComponent
+        parent = parts.parent
         self.source = source
         kind = SearchFileKind.classify(name: name, isDirectory: metadata["directory"] as? Bool == true)
         modified = (metadata["modified"] as? NSNumber)?.doubleValue
@@ -70,6 +111,25 @@ struct SearchEntry {
         let py = (pinyin ?? PinyinConverter()).convert(name)
         pinyinFull = py.full
         pinyinInitials = py.initials
+    }
+    init(path: String, meta: IndexedFileMetadata?, source: String, pinyin: PinyinConverter? = nil) {
+        self.path = path
+        let parts = Self.splitPath(path)
+        name = parts.name
+        lowerName = name.lowercased()
+        parent = parts.parent
+        self.source = source
+        kind = SearchFileKind.classify(name: name, isDirectory: meta?.directory == true)
+        modified = meta?.modified
+        size = meta?.size
+        if let pinyin = pinyin {
+            let py = pinyin.convert(name)
+            pinyinFull = py.full
+            pinyinInitials = py.initials
+        } else {
+            pinyinFull = ""
+            pinyinInitials = ""
+        }
     }
 }
 
@@ -270,6 +330,51 @@ enum ResultOrdering {
         if order == .orderedSame { return a.path < b.path }
         return ascending ? order == .orderedAscending : order == .orderedDescending
     }
+    static func top(_ items: [SearchEntry], limit: Int, key: String, ascending: Bool, isCancelled: () -> Bool = { false }) -> [SearchEntry]? {
+        guard limit > 0, !items.isEmpty else { return [] }
+        if items.count <= limit {
+            var copy = items
+            var comparisons = 0
+            do {
+                try copy.sort {
+                    comparisons += 1
+                    if comparisons % 1024 == 0 && isCancelled() { throw SearchAborted.cancelled }
+                    return precedes($0, $1, key: key, ascending: ascending)
+                }
+            } catch { return nil }
+            return copy
+        }
+        // Max-heap by "worse" order: heap[0] is the worst element among the current top `limit`.
+        var heap = Array(items.prefix(limit))
+        func siftDown(_ start: Int) {
+            var idx = start
+            let count = heap.count
+            while true {
+                let left = idx * 2 + 1
+                if left >= count { break }
+                let right = left + 1
+                var worst = idx
+                if precedes(heap[worst], heap[left], key: key, ascending: ascending) { worst = left }
+                if right < count && precedes(heap[worst], heap[right], key: key, ascending: ascending) { worst = right }
+                if worst == idx { break }
+                heap.swapAt(idx, worst)
+                idx = worst
+            }
+        }
+        for i in stride(from: heap.count / 2 - 1, through: 0, by: -1) {
+            siftDown(i)
+        }
+        for i in limit..<items.count {
+            if i % 1024 == 0 && isCancelled() { return nil }
+            let candidate = items[i]
+            if precedes(candidate, heap[0], key: key, ascending: ascending) {
+                heap[0] = candidate
+                siftDown(0)
+            }
+        }
+        heap.sort { precedes($0, $1, key: key, ascending: ascending) }
+        return heap
+    }
 }
 
 enum SearchHistory {
@@ -370,6 +475,24 @@ enum PathDisplay {
     }
 }
 
+enum GlassIntensity: String, CaseIterable {
+    case clear, regular, soft
+    static let defaultsKey = "glassIntensity"
+    var title: String {
+        switch self {
+        case .clear: return "清透液态玻璃（强折射）"
+        case .regular: return "标准液态玻璃（推荐）"
+        case .soft: return "柔和毛玻璃（高对比）"
+        }
+    }
+    static func load() -> GlassIntensity {
+        GlassIntensity(rawValue: UserDefaults.standard.string(forKey: defaultsKey) ?? "") ?? .regular
+    }
+    static func save(_ value: GlassIntensity) {
+        UserDefaults.standard.set(value.rawValue, forKey: defaultsKey)
+    }
+}
+
 final class GlobalShortcut {
     var action: (() -> Void)?
     var keyCode: UInt32 = 49
@@ -439,13 +562,15 @@ final class AppSettings: NSObject, NSWindowDelegate {
     let login = NSButton(checkboxWithTitle: "登录时启动", target: nil, action: nil)
     let hour = NSTextField()
     let minute = NSTextField()
+    let glassPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     let shareRows = SettingsRows()
     var shareButtons = [NSButton]()
     var startingDisabled = Set<String>()
     var changed: (() -> Void)?
+    var glassChanged: ((GlassIntensity) -> Void)?
     init(shortcut: GlobalShortcut) {
         self.shortcut = shortcut
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 690), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 735), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         super.init()
         window.title = "everything · 设置"
         window.isReleasedWhenClosed = false
@@ -472,6 +597,11 @@ final class AppSettings: NSObject, NSWindowDelegate {
         let autoLabel = NSTextField(labelWithString: "自动刷新与启动")
         autoLabel.font = .boldSystemFont(ofSize: 16)
         let colon = NSTextField(labelWithString: ":")
+        let glassLabel = NSTextField(labelWithString: "界面玻璃风格")
+        glassLabel.font = .boldSystemFont(ofSize: 16)
+        glassPopup.addItems(withTitles: GlassIntensity.allCases.map(\.title))
+        glassPopup.target = self
+        glassPopup.action = #selector(glassSelectionChanged)
         let shareLabel = NSTextField(labelWithString: "参与搜索的共享盘")
         shareLabel.font = .boldSystemFont(ofSize: 16)
         let shareHelp = NSTextField(wrappingLabelWithString: "按实际盘名勾选。个人文件夹始终参与搜索；新连接的共享盘默认启用。")
@@ -483,7 +613,7 @@ final class AppSettings: NSObject, NSWindowDelegate {
         shareRows.translatesAutoresizingMaskIntoConstraints = false
         let reload = NSButton(title: "重新检测共享盘", target: self, action: #selector(reloadShares))
         let save = NSButton(title: "保存设置", target: self, action: #selector(saveSettings))
-        for item in [autoLabel, daily, hour, colon, minute, login, shareLabel, shareHelp, shareScroll, reload, save] {
+        for item in [autoLabel, daily, hour, colon, minute, login, glassLabel, glassPopup, shareLabel, shareHelp, shareScroll, reload, save] {
             item.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(item)
         }
         NSLayoutConstraint.activate([
@@ -493,7 +623,9 @@ final class AppSettings: NSObject, NSWindowDelegate {
             colon.leadingAnchor.constraint(equalTo: hour.trailingAnchor, constant: 5), colon.centerYAnchor.constraint(equalTo: daily.centerYAnchor),
             minute.leadingAnchor.constraint(equalTo: colon.trailingAnchor, constant: 5), minute.centerYAnchor.constraint(equalTo: daily.centerYAnchor), minute.widthAnchor.constraint(equalToConstant: 40),
             login.topAnchor.constraint(equalTo: daily.bottomAnchor, constant: 12), login.leadingAnchor.constraint(equalTo: title.leadingAnchor),
-            shareLabel.topAnchor.constraint(equalTo: login.bottomAnchor, constant: 26), shareLabel.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            glassLabel.topAnchor.constraint(equalTo: login.bottomAnchor, constant: 22), glassLabel.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+            glassPopup.leadingAnchor.constraint(equalTo: glassLabel.trailingAnchor, constant: 14), glassPopup.centerYAnchor.constraint(equalTo: glassLabel.centerYAnchor), glassPopup.widthAnchor.constraint(equalToConstant: 230),
+            shareLabel.topAnchor.constraint(equalTo: glassLabel.bottomAnchor, constant: 24), shareLabel.leadingAnchor.constraint(equalTo: title.leadingAnchor),
             shareHelp.topAnchor.constraint(equalTo: shareLabel.bottomAnchor, constant: 8), shareHelp.leadingAnchor.constraint(equalTo: title.leadingAnchor), shareHelp.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24),
             shareScroll.topAnchor.constraint(equalTo: shareHelp.bottomAnchor, constant: 12), shareScroll.leadingAnchor.constraint(equalTo: title.leadingAnchor), shareScroll.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24), shareScroll.bottomAnchor.constraint(equalTo: save.topAnchor, constant: -16),
             shareRows.leadingAnchor.constraint(equalTo: shareScroll.contentView.leadingAnchor, constant: 10), shareRows.topAnchor.constraint(equalTo: shareScroll.contentView.topAnchor, constant: 10), shareRows.widthAnchor.constraint(equalTo: shareScroll.widthAnchor, constant: -35),
@@ -529,12 +661,21 @@ final class AppSettings: NSObject, NSWindowDelegate {
             startingDisabled = disabled; message.textColor = .secondaryLabelColor; message.stringValue = "已保存，搜索范围立即生效。快捷键修改后会自动保存。"
         }
     }
+    @objc func glassSelectionChanged() {
+        let idx = glassPopup.indexOfSelectedItem
+        guard GlassIntensity.allCases.indices.contains(idx) else { return }
+        let selected = GlassIntensity.allCases[idx]
+        GlassIntensity.save(selected)
+        glassChanged?(selected)
+    }
     func show() {
         let defaults = UserDefaults.standard
         daily.state = defaults.bool(forKey: "autoRefresh") ? .on : .off
         login.state = defaults.bool(forKey: "startAtLogin") ? .on : .off
         hour.stringValue = String(format: "%02d", defaults.integer(forKey: "refreshHour"))
         minute.stringValue = String(format: "%02d", defaults.integer(forKey: "refreshMinute"))
+        let savedGlass = GlassIntensity.load()
+        glassPopup.selectItem(at: GlassIntensity.allCases.firstIndex(of: savedGlass) ?? 1)
         startingDisabled = SharedSources.readDisabled(in: dataURL)
         shareButtons.removeAll(); reloadShares()
         record.title = shortcut.label
@@ -691,19 +832,45 @@ final class HistoryDeleteButton: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
-func makeGlassContainer(cornerRadius: CGFloat) -> (root: NSView, content: NSView) {
+func applyGlassStyle(_ intensity: GlassIntensity, to view: NSView, interactive: Bool) {
+    if #available(macOS 26.0, *), let glass = view as? NSGlassEffectView {
+        switch intensity {
+        case .clear:
+            glass.style = .clear
+            glass.tintColor = nil
+        case .regular:
+            glass.style = .regular
+            glass.tintColor = nil
+        case .soft:
+            glass.style = .regular
+            glass.tintColor = NSColor.controlBackgroundColor.withAlphaComponent(0.28)
+        }
+        if #available(macOS 27.0, *) {
+            glass.effectIsInteractive = interactive
+        }
+    } else if let effect = view as? NSVisualEffectView {
+        switch intensity {
+        case .clear: effect.material = .popover
+        case .regular: effect.material = .hudWindow
+        case .soft: effect.material = .underWindowBackground
+        }
+    }
+}
+
+func makeGlassContainer(cornerRadius: CGFloat, interactive: Bool = false) -> (root: NSView, content: NSView) {
+    let intensity = GlassIntensity.load()
     if #available(macOS 26.0, *) {
         let glass = NSGlassEffectView()
-        glass.style = .regular
         glass.cornerRadius = cornerRadius
+        applyGlassStyle(intensity, to: glass, interactive: interactive)
         let content = NSView()
         glass.contentView = content
         return (glass, content)
     }
     let effect = NSVisualEffectView()
-    effect.material = .popover
     effect.blendingMode = .behindWindow
     effect.state = .active
+    applyGlassStyle(intensity, to: effect, interactive: interactive)
     effect.wantsLayer = true
     effect.layer?.cornerRadius = cornerRadius
     effect.layer?.masksToBounds = true
@@ -727,21 +894,32 @@ final class GlassTableRowView: NSTableRowView {
             if oldValue != isHovered { needsDisplay = true }
         }
     }
+    var isAlternateRow = false {
+        didSet {
+            if oldValue != isAlternateRow { needsDisplay = true }
+        }
+    }
     override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
     override func prepareForReuse() {
         super.prepareForReuse()
         isHovered = false
+        isAlternateRow = false
     }
     override func drawBackground(in dirtyRect: NSRect) {
-        guard isHovered, !isSelected else { return }
+        guard !isSelected else { return }
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let rect = bounds.insetBy(dx: 6, dy: 1.5)
         let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
-        (isDark ? NSColor.white.withAlphaComponent(0.08) : NSColor.white.withAlphaComponent(0.42)).setFill()
-        path.fill()
-        NSColor.white.withAlphaComponent(isDark ? 0.14 : 0.65).setStroke()
-        path.lineWidth = 0.5
-        path.stroke()
+        if isHovered {
+            (isDark ? NSColor.white.withAlphaComponent(0.09) : NSColor.white.withAlphaComponent(0.52)).setFill()
+            path.fill()
+            NSColor.white.withAlphaComponent(isDark ? 0.14 : 0.75).setStroke()
+            path.lineWidth = 0.5
+            path.stroke()
+        } else if isAlternateRow {
+            (isDark ? NSColor.white.withAlphaComponent(0.028) : NSColor.white.withAlphaComponent(0.22)).setFill()
+            path.fill()
+        }
     }
     override func drawSelection(in dirtyRect: NSRect) {
         guard selectionHighlightStyle != .none else { return }
@@ -958,6 +1136,10 @@ final class HistoryDropdown {
             parentWindow.addChildWindow(panel, ordered: .above)
         }
         panel.orderFront(nil)
+    }
+
+    func apply(intensity: GlassIntensity) {
+        applyGlassStyle(intensity, to: rootView, interactive: false)
     }
 
     func hide() {
@@ -1208,6 +1390,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewD
     let search = NSSearchField()
     let clearSearchButton = NSButton()
     var searchCapsule: NSView!
+    var rootBackdropView: NSVisualEffectView?
+    var interactiveGlassViews = [NSView]()
+    var staticGlassViews = [NSView]()
     var searchDebounceTimer: Timer?
     let actionButton = NSButton()
     let actionMenu = NSMenu()
@@ -1229,7 +1414,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewD
     var paths = [String]()
     var entries = [SearchEntry]()
     var activeSearch: SearchCancellation?
-    var metadata = [String: [String: Any]]()
+    var metadata = [String: IndexedFileMetadata]()
+    var indexLoadGeneration = 0
     var sourceByPath = [String: String]()
     var sourceIDByPath = [String: String]()
     var sourceSummaries = [[String: Any]]()
@@ -1336,10 +1522,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewD
         window.backgroundColor = .clear
         window.minSize = NSSize(width: 780, height: 460)
         let rootBackdrop = NSVisualEffectView()
-        rootBackdrop.material = .hudWindow
         rootBackdrop.blendingMode = .behindWindow
         rootBackdrop.state = .active
         rootBackdrop.autoresizingMask = [.width, .height]
+        rootBackdropView = rootBackdrop
         window.contentView = rootBackdrop
         let view = rootBackdrop
 
@@ -1357,10 +1543,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewD
             topContainer = host
             topContent = host
         }
-        let (searchGlass, searchContent) = makeGlassContainer(cornerRadius: 18)
+        let (searchGlass, searchContent) = makeGlassContainer(cornerRadius: 18, interactive: true)
         searchCapsule = searchGlass
-        let (controlsGlass, controlsContent) = makeGlassContainer(cornerRadius: 18)
-        let (bottomGlass, bottomContent) = makeGlassContainer(cornerRadius: 15)
+        let (controlsGlass, controlsContent) = makeGlassContainer(cornerRadius: 18, interactive: true)
+        let (bottomGlass, bottomContent) = makeGlassContainer(cornerRadius: 15, interactive: false)
+        interactiveGlassViews = [searchGlass, controlsGlass]
+        staticGlassViews = [bottomGlass]
+        applyGlassIntensity(GlassIntensity.load())
 
         search.isBordered = false
         search.isBezeled = false
@@ -1798,8 +1987,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewD
                 guard let self = self else { return }
                 self.statusItem?.button?.toolTip = "everything · " + (self.shortcut?.label ?? "")
             }
+            shortcutSettings?.glassChanged = { [weak self] intensity in
+                self?.applyGlassIntensity(intensity)
+            }
         }
         shortcutSettings?.show()
+    }
+    func applyGlassIntensity(_ intensity: GlassIntensity) {
+        if let backdrop = rootBackdropView {
+            switch intensity {
+            case .clear: backdrop.material = .popover
+            case .regular: backdrop.material = .hudWindow
+            case .soft: backdrop.material = .underWindowBackground
+            }
+        }
+        for v in interactiveGlassViews { applyGlassStyle(intensity, to: v, interactive: true) }
+        for v in staticGlassViews { applyGlassStyle(intensity, to: v, interactive: false) }
+        historyDropdown.apply(intensity: intensity)
     }
     @objc func showSearch() {
         guard window != nil else { return }
@@ -1845,7 +2049,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewD
         let p = matches[row]
         let source = sourceByPath[p] ?? "本地"
         let colID = tableColumn?.identifier.rawValue ?? "path"
-        let isDirectory = metadata[p]?["directory"] as? Bool == true
+        let isDirectory = metadata[p]?.directory == true
 
         switch colID {
         case "source":
@@ -1884,7 +2088,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewD
             let reuseID = NSUserInterfaceItemIdentifier("modifiedCell")
             let cell = (tableView.makeView(withIdentifier: reuseID, owner: self) as? SimpleTextCellView)
                 ?? SimpleTextCellView(reuseID: reuseID, font: .monospacedDigitSystemFont(ofSize: 12, weight: .regular), alignment: .left, lineBreak: .byTruncatingTail)
-            let value = (metadata[p]?["modified"] as? Double).map { dateFormat.string(from: Date(timeIntervalSince1970: $0)) } ?? "待刷新"
+            let value = metadata[p]?.modified.map { dateFormat.string(from: Date(timeIntervalSince1970: $0)) } ?? "待刷新"
             cell.field.stringValue = value
             cell.toolTip = value
             return cell
@@ -1895,8 +2099,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewD
                 ?? SimpleTextCellView(reuseID: reuseID, font: .monospacedDigitSystemFont(ofSize: 12, weight: .regular), alignment: .right, lineBreak: .byTruncatingTail)
             let value: String
             if isDirectory { value = "—" }
-            else if let bytes = metadata[p]?["size"] as? NSNumber {
-                value = ByteCountFormatter.string(fromByteCount: bytes.int64Value, countStyle: .file)
+            else if let bytes = metadata[p]?.size {
+                value = ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
             } else { value = "待刷新" }
             cell.field.stringValue = value
             cell.toolTip = value
@@ -1919,7 +2123,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewD
         }
     }
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        GlassTableRowView()
+        let rv = GlassTableRowView()
+        rv.isAlternateRow = (row % 2 == 1)
+        return rv
+    }
+    func tableView(_ tableView: NSTableView, didAdd rowView: NSTableRowView, forRow row: Int) {
+        if let rv = rowView as? GlassTableRowView {
+            rv.isAlternateRow = (row % 2 == 1)
+        }
     }
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         matches.indices.contains(row) && snippets[matches[row]] != nil ? 54 : 36
@@ -2181,20 +2392,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewD
             }
             pinnedMatches.sort { (pinnedOrder[$0.path] ?? 0) < (pinnedOrder[$1.path] ?? 0) }
             recentMatches.sort { (recentOrder[$0.path] ?? 0) < (recentOrder[$1.path] ?? 0) }
-            if let key = sortKey {
-                var comparisons = 0
-                do {
-                    try normalMatches.sort {
-                        comparisons += 1
-                        if comparisons % 1024 == 0 && cancellation.isCancelled { throw SearchAborted.cancelled }
-                        return ResultOrdering.precedes($0, $1, key: key, ascending: ascending)
-                    }
-                } catch { return }
+            let count = pinnedMatches.count + recentMatches.count + normalMatches.count
+            let remainingLimit = max(0, 500 - pinnedMatches.count - recentMatches.count)
+            let topNormals: [SearchEntry]
+            if remainingLimit == 0 {
+                topNormals = []
+            } else if let key = sortKey {
+                guard let selectedTop = ResultOrdering.top(normalMatches, limit: remainingLimit, key: key, ascending: ascending, isCancelled: { cancellation.isCancelled }) else { return }
+                topNormals = selectedTop
+            } else {
+                topNormals = Array(normalMatches.prefix(remainingLimit))
             }
-            let ordered = pinnedMatches + recentMatches + normalMatches
+            let ordered = pinnedMatches + recentMatches + topNormals
             guard !cancellation.isCancelled else { return }
             let results = ordered.prefix(500).map(\.path)
-            let count = ordered.count
             DispatchQueue.main.async {
                 guard current == self.generation else { return }
                 if self.isDraggingResults { self.filterAfterDrag = true; return }
@@ -2287,39 +2498,53 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewD
         if lastKey == key { return }
         loading = true
         queue.async {
-            var result: [String: Any]?
-            if let raw = try? Data(contentsOf: url) { result = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] }
-            let obj = result
-            let allPaths = obj?["paths"] as? [String] ?? []
-            let attributes = obj?["metadata"] as? [String: [String: Any]] ?? [:]
-            let sources = obj?["sources"] as? [[String: Any]] ?? []
-            var sourceMap = [String: String]()
-            var sourceIDs = [String: String]()
-            let disabled = SharedSources.readDisabled(in: self.data)
-            var allowed = Set<String>()
-            for source in sources where !disabled.contains(source["id"] as? String ?? "") {
-                let name = source["name"] as? String ?? "本地"
-                for path in source["paths"] as? [String] ?? [] { sourceMap[path] = name; sourceIDs[path] = source["id"] as? String ?? ""; allowed.insert(path) }
+            var payload: IndexFilePayload?
+            if let raw = try? Data(contentsOf: url) {
+                payload = try? JSONDecoder().decode(IndexFilePayload.self, from: raw)
             }
-            let list = allPaths.filter { allowed.contains($0) }
-            let pinyin = PinyinConverter()
-            let prepared = list.map { SearchEntry(path: $0, metadata: attributes[$0] ?? [:], source: sourceMap[$0] ?? "本地", pinyin: pinyin) }
+            let attributes = payload?.metadata ?? [:]
+            let sources = payload?.sources ?? []
+            let disabled = SharedSources.readDisabled(in: self.data)
+            var totalCount = 0
+            for source in sources where !disabled.contains(source.id ?? "") {
+                totalCount += source.paths?.count ?? 0
+            }
+            var list = [String]()
+            list.reserveCapacity(totalCount)
+            var sourceMap = [String: String](minimumCapacity: totalCount)
+            var sourceIDs = [String: String](minimumCapacity: totalCount)
+            var prepared = [SearchEntry]()
+            prepared.reserveCapacity(totalCount)
+            var summaries = [[String: Any]]()
+            summaries.reserveCapacity(sources.count)
+            for source in sources {
+                let sid = source.id ?? ""
+                let name = source.name ?? "本地"
+                let sourcePaths = source.paths ?? []
+                var summary: [String: Any] = ["id": sid, "name": name, "count": sourcePaths.count]
+                if let root = source.root { summary["root"] = root }
+                if let updated = source.updated { summary["updated"] = updated }
+                summaries.append(summary)
+                guard !disabled.contains(sid) else { continue }
+                for path in sourcePaths {
+                    list.append(path)
+                    sourceMap[path] = name
+                    sourceIDs[path] = sid
+                    prepared.append(SearchEntry(path: path, meta: attributes[path], source: name, pinyin: nil))
+                }
+            }
             DispatchQueue.main.async {
                 self.loading = false
                 guard disabled == SharedSources.readDisabled(in: self.data) else { self.lastKey = ""; self.poll(); return }
-                if let obj = obj {
+                if let payload = payload {
+                    self.indexLoadGeneration += 1
+                    let loadGen = self.indexLoadGeneration
                     self.paths = list
                     self.entries = prepared
                     self.metadata = attributes
                     self.sourceByPath = sourceMap
                     self.sourceIDByPath = sourceIDs
-                    self.sourceSummaries = sources.map { source in
-                        var summary = source
-                        summary["count"] = (source["paths"] as? [String] ?? []).count
-                        summary.removeValue(forKey: "paths")
-                        summary.removeValue(forKey: "metadata")
-                        return summary
-                    }
+                    self.sourceSummaries = summaries
                     self.showSourceSummary()
                     let selected = self.selectedScope.isEmpty ? (UserDefaults.standard.string(forKey: "searchScope") ?? "") : self.selectedScope
                     let names = Array(Set(sourceMap.values)).sorted()
@@ -2327,9 +2552,24 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewD
                     self.scopeControl.addItems(withTitles: ["全部"] + names)
                     self.scopeControl.selectItem(withTitle: selected.isEmpty ? "全部" : selected)
                     if self.scopeControl.indexOfSelectedItem < 0 { self.scopeControl.selectItem(at: 0) }
-                    self.stamp = obj["updated"] as? String ?? ""
+                    self.stamp = payload.updated ?? ""
                     self.lastKey = key
                     self.filter()
+                    DispatchQueue.global(qos: .utility).async {
+                        let pinyin = PinyinConverter()
+                        var enriched = prepared
+                        for i in enriched.indices {
+                            let py = pinyin.convert(enriched[i].name)
+                            enriched[i].pinyinFull = py.full
+                            enriched[i].pinyinInitials = py.initials
+                        }
+                        DispatchQueue.main.async {
+                            guard self.indexLoadGeneration == loadGen else { return }
+                            let validPaths = self.sourceByPath
+                            self.entries = enriched.filter { validPaths[$0.path] != nil }
+                            if self.hasActiveQuery { self.filter() }
+                        }
+                    }
                 }
             }
         }
