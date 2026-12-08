@@ -11,6 +11,13 @@ precondition(SearchCriteria(terms: ["报告", "计划"], scope: "共享盘", kin
 precondition(!SearchCriteria(terms: ["报告"], scope: "本地", kind: .all).includes(b))
 precondition(ResultOrdering.precedes(b, a, key: "modified", ascending: false))
 precondition(ResultOrdering.precedes(a, b, key: "size", ascending: true))
+precondition(SearchHighlight.ranges("😀报告报告", terms: ["报告", "告报"]) == [NSRange(location: 2, length: 4)])
+precondition(SearchHighlight.ranges("İstanbul ABC", terms: ["abc"]).first == NSRange(location: 9, length: 3))
+precondition(!SearchCriteria(terms: ["报告", "缺失"], scope: "", kind: .all).includes(b))
+let composed = SearchEntry(path: "/tmp/café.txt", metadata: [:], source: "本地")
+precondition(!SearchCriteria(terms: ["cafe\u{301}"], scope: "", kind: .all).includes(composed))
+precondition(SearchHighlight.ranges("café", terms: ["cafe\u{301}"]).isEmpty)
+precondition(SearchHighlight.ranges("😀ABC", terms: ["abc"]) == [NSRange(location: 2, length: 3)])
 print("search and sorting checks passed")
 '''
 with tempfile.TemporaryDirectory(dir='/private/tmp') as temp:

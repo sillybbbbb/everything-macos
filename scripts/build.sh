@@ -9,12 +9,17 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/Resources/EverythingIcon.icns" "$APP/Contents/Resources/"
+mkdir -p "$APP/Contents/Resources/content/vendor"
+cp "$ROOT/Resources/content/"*.py "$APP/Contents/Resources/content/"
+cp -R "$ROOT/Resources/content/vendor/xlrd" "$APP/Contents/Resources/content/vendor/"
+cp "$ROOT/Resources/content/vendor/xlrd-2.0.2.dist-info/LICENSE" "$APP/Contents/Resources/content/vendor/XLrd-LICENSE"
+find "$APP/Contents/Resources/content" -name __pycache__ -type d -prune -exec rm -rf {} +
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
 mkdir -p "$BUILD/search-src" "$BUILD/indexer-src"
 cp "$ROOT/Sources/Search.swift" "$BUILD/search-src/main.swift"
 cp "$ROOT/Sources/Indexer.swift" "$BUILD/indexer-src/main.swift"
 for ARCH in arm64 x86_64; do
-  xcrun swiftc -O -sdk "$SDK" -target "$ARCH-apple-macos12.0" -module-cache-path "$CACHE" "$ROOT/Sources/SharedSources.swift" "$BUILD/search-src/main.swift" -o "$BUILD/Search-$ARCH" -framework Cocoa -framework Quartz -framework Carbon
+  xcrun swiftc -O -sdk "$SDK" -target "$ARCH-apple-macos12.0" -module-cache-path "$CACHE" "$ROOT/Sources/SharedSources.swift" "$ROOT/Sources/ContentSearch.swift" "$BUILD/search-src/main.swift" -o "$BUILD/Search-$ARCH" -framework Cocoa -framework Quartz -framework Carbon -lsqlite3
   xcrun swiftc -O -sdk "$SDK" -target "$ARCH-apple-macos12.0" -module-cache-path "$CACHE" "$ROOT/Sources/SharedSources.swift" "$BUILD/indexer-src/main.swift" -o "$BUILD/Indexer-$ARCH"
 done
 xcrun lipo -create "$BUILD/Search-arm64" "$BUILD/Search-x86_64" -output "$APP/Contents/MacOS/ShareSearch"

@@ -66,8 +66,60 @@ struct SearchCriteria {
     let terms: [String]
     let scope: String
     let kind: SearchFileKind
+    func allows(_ entry: SearchEntry) -> Bool {
+        (scope.isEmpty || scope == entry.source) && (kind == .all || kind == entry.kind)
+    }
     func includes(_ entry: SearchEntry) -> Bool {
-        (scope.isEmpty || scope == entry.source) && (kind == .all || kind == entry.kind) && terms.allSatisfy { entry.lowerName.contains($0) }
+        let value = entry.name as NSString
+        let fullRange = NSRange(location: 0, length: value.length)
+        return allows(entry) && terms.allSatisfy {
+            value.range(of: $0, options: [.caseInsensitive, .literal], range: fullRange,
+                        locale: Locale(identifier: "en_US_POSIX")).location != NSNotFound
+        }
+    }
+}
+
+enum SearchHighlight {
+    static func ranges(_ text: String, terms: [String]) -> [NSRange] {
+        let value = text as NSString
+        var ranges = [NSRange]()
+        for term in terms where !term.isEmpty {
+            var start = 0
+            while start < value.length {
+                let range = value.range(of: term, options: [.caseInsensitive, .literal],
+                                        range: NSRange(location: start, length: value.length - start),
+                                        locale: Locale(identifier: "en_US_POSIX"))
+                if range.location == NSNotFound || range.length == 0 { break }
+                ranges.append(range)
+                start = NSMaxRange(range)
+            }
+        }
+        ranges.sort { $0.location < $1.location }
+        var merged = [NSRange]()
+        for range in ranges {
+            if let last = merged.last, range.location <= NSMaxRange(last) {
+                merged[merged.count - 1] = NSUnionRange(last, range)
+            } else { merged.append(range) }
+        }
+        return merged
+    }
+    static func attributed(_ text: String, terms: [String], font: NSFont, secondary: Bool = false) -> NSAttributedString {
+        let result = NSMutableAttributedString(string: text, attributes: [.font: font, .foregroundColor: secondary ? NSColor.secondaryLabelColor : NSColor.labelColor])
+        for range in ranges(text, terms: terms) { result.addAttribute(.backgroundColor, value: NSColor.systemYellow.withAlphaComponent(0.55), range: range) }
+        return result
+    }
+}
+
+struct ContentRefreshTracker {
+    private var previousKey: String?
+    private var dirty = false
+
+    mutating func shouldRefresh(key: String, isRunning: Bool, searchEnabled: Bool) -> Bool {
+        if let previousKey = previousKey, previousKey != key { dirty = true }
+        previousKey = key
+        guard dirty, !isRunning else { return false }
+        dirty = false
+        return searchEnabled
     }
 }
 
@@ -368,6 +420,7 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
     let search = NSSearchField()
     let scopeControl = NSPopUpButton(frame: .zero, pullsDown: false)
     let kindControl = NSPopUpButton(frame: .zero, pullsDown: false)
+    let contentControl = NSButton(checkboxWithTitle: "检索正文", target: nil, action: nil)
     let table = SearchTable()
     var isDraggingResults = false
     var filterAfterDrag = false
@@ -379,14 +432,21 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
     var activeSearch: SearchCancellation?
     var metadata = [String: [String: Any]]()
     var sourceByPath = [String: String]()
+    var sourceIDByPath = [String: String]()
     var sourceSummaries = [[String: Any]]()
     var indexIsRunning = false
+    var scannerProgress = ""
     let dateFormat: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
         return formatter
     }()
     var matches = [String]()
+    var snippets = [String: String]()
+    var contentWarnings = [String: String]()
+    var displayTerms = [String]()
+    var contentError: String?
+    var contentRefreshTracker = ContentRefreshTracker()
     var stamp = ""
     var loading = false
     var generation = 0
@@ -465,7 +525,7 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
         let view = window.contentView!
         let title = NSTextField(labelWithString: "everything")
         title.font = .boldSystemFont(ofSize: 24)
-        let help = NSTextField(wrappingLabelWithString: "仅匹配名称；空格预览，双击打开，⌘C 复制，也可直接拖出文件。支持多选。")
+        let help = NSTextField(wrappingLabelWithString: "名称包含全部词；勾选正文时，名称或正文包含全部词均可。空格预览，双击打开，⌘C 复制，也可直接拖出文件。支持多选。")
         help.textColor = .secondaryLabelColor
         search.placeholderString = "例如：工作 报告，或 计划 .docx"
         search.delegate = self
@@ -484,6 +544,9 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
         kindControl.toolTip = "按文件扩展名筛选；文件夹单独分类"
         let savedKind = SearchFileKind(rawValue: UserDefaults.standard.string(forKey: "searchFileKind") ?? "") ?? .all
         kindControl.selectItem(at: SearchFileKind.allCases.firstIndex(of: savedKind) ?? 0)
+        contentControl.state = UserDefaults.standard.bool(forKey: "searchContent") ? .on : .off
+        contentControl.target = self; contentControl.action = #selector(filtersChanged)
+        contentControl.toolTip = "文件名包含全部词，或正文包含全部词；适用当前范围和类型筛选"
         let refresh = NSButton(title: "刷新索引", target: self, action: #selector(refreshIndex))
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
@@ -523,7 +586,7 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
         info.font = .systemFont(ofSize: 12)
         progress.font = .systemFont(ofSize: 12)
         progress.textColor = .secondaryLabelColor
-        for item in [title, help, search, refresh, scopeControl, kindLabel, kindControl, scroll, info, progress] {
+        for item in [title, help, search, refresh, scopeControl, kindLabel, kindControl, contentControl, scroll, info, progress] {
             item.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(item)
         }
@@ -535,7 +598,7 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
             refresh.leadingAnchor.constraint(equalTo: search.trailingAnchor, constant: 12), refresh.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24), refresh.centerYAnchor.constraint(equalTo: search.centerYAnchor),
             scopeControl.leadingAnchor.constraint(equalTo: title.leadingAnchor), scopeControl.topAnchor.constraint(equalTo: search.bottomAnchor, constant: 12), scopeControl.heightAnchor.constraint(equalToConstant: 28),
             kindLabel.leadingAnchor.constraint(equalTo: scopeControl.trailingAnchor, constant: 20), kindLabel.centerYAnchor.constraint(equalTo: scopeControl.centerYAnchor),
-            kindControl.leadingAnchor.constraint(equalTo: kindLabel.trailingAnchor, constant: 8), kindControl.centerYAnchor.constraint(equalTo: scopeControl.centerYAnchor), kindControl.widthAnchor.constraint(equalToConstant: 205), kindControl.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -24),
+            kindControl.leadingAnchor.constraint(equalTo: kindLabel.trailingAnchor, constant: 8), kindControl.centerYAnchor.constraint(equalTo: scopeControl.centerYAnchor), kindControl.widthAnchor.constraint(equalToConstant: 205), contentControl.leadingAnchor.constraint(equalTo: kindControl.trailingAnchor, constant: 18), contentControl.centerYAnchor.constraint(equalTo: scopeControl.centerYAnchor), contentControl.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -24),
             scroll.topAnchor.constraint(equalTo: scopeControl.bottomAnchor, constant: 12), scroll.leadingAnchor.constraint(equalTo: title.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24), scroll.bottomAnchor.constraint(equalTo: info.topAnchor, constant: -14),
             info.leadingAnchor.constraint(equalTo: title.leadingAnchor), info.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24), info.bottomAnchor.constraint(equalTo: progress.topAnchor, constant: -8),
             progress.leadingAnchor.constraint(equalTo: title.leadingAnchor), progress.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -24), progress.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -20)
@@ -693,10 +756,27 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
             } else { value = "待刷新" }
         default: value = (p as NSString).deletingLastPathComponent
         }
+        if tableColumn?.identifier.rawValue == "name" {
+            let name = NSTextField(labelWithString: "")
+            name.attributedStringValue = SearchHighlight.attributed(value, terms: displayTerms, font: .systemFont(ofSize: NSFont.systemFontSize))
+            name.lineBreakMode = .byTruncatingMiddle
+            guard let snippet = snippets[p] else { name.toolTip = p; return name }
+            let excerpt = NSTextField(labelWithString: "")
+            excerpt.attributedStringValue = SearchHighlight.attributed(snippet, terms: displayTerms, font: .systemFont(ofSize: 11), secondary: true)
+            excerpt.lineBreakMode = .byTruncatingTail
+            let stack = NSStackView(views: [name, excerpt]); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 1
+            name.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            excerpt.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            stack.toolTip = p + "\n" + snippet + (contentWarnings[p].map { $0.isEmpty ? "" : "\n" + $0 } ?? "")
+            return stack
+        }
         let text = NSTextField(labelWithString: value)
         text.lineBreakMode = .byTruncatingMiddle
         text.toolTip = p
         return text
+    }
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        matches.indices.contains(row) && snippets[matches[row]] != nil ? 46 : 30
     }
     func controlTextDidChange(_ obj: Notification) { filter() }
     var selectedScope: String { scopeControl.indexOfSelectedItem <= 0 ? "" : (scopeControl.titleOfSelectedItem ?? "") }
@@ -705,6 +785,7 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
         return SearchFileKind.allCases.indices.contains(index) ? SearchFileKind.allCases[index] : .all
     }
     @objc func filtersChanged() {
+        UserDefaults.standard.set(contentControl.state == .on, forKey: "searchContent")
         UserDefaults.standard.set(selectedScope, forKey: "searchScope")
         UserDefaults.standard.set(selectedKind.rawValue, forKey: "searchFileKind")
         filter()
@@ -759,9 +840,12 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
         activeSearch?.cancel()
         let cancellation = SearchCancellation()
         activeSearch = cancellation
-        let criteria = SearchCriteria(terms: search.stringValue.lowercased().split(whereSeparator: { $0.isWhitespace }).map(String.init), scope: selectedScope, kind: selectedKind)
+        let criteria = SearchCriteria(terms: search.stringValue.split(whereSeparator: { $0.isWhitespace }).map(String.init), scope: selectedScope, kind: selectedKind)
         let filterLabel = [criteria.scope.isEmpty ? nil : criteria.scope, criteria.kind == .all ? nil : criteria.kind.title].compactMap { $0 }.joined(separator: " / ")
         let snapshot = entries
+        let sourceIDs = sourceIDByPath
+        let searchContent = contentControl.state == .on && !criteria.terms.isEmpty
+        let database = data.appendingPathComponent("content.sqlite3")
         let sorting = table.sortDescriptors.first
         let sortKey = sorting?.key
         let ascending = sorting?.ascending ?? true
@@ -775,6 +859,19 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
             for (index, entry) in snapshot.enumerated() {
                 if index % 512 == 0 && cancellation.isCancelled { return }
                 if criteria.includes(entry) { found.append(entry) }
+            }
+            var contentHits = [String: ContentSearch.Hit]()
+            var errorMessage: String?
+            if searchContent {
+                do {
+                    let eligible = Dictionary(uniqueKeysWithValues: snapshot.lazy.filter { criteria.allows($0) }.compactMap { entry in sourceIDs[entry.path].map { (entry.path, $0) } })
+                    contentHits = try ContentSearch.search(database: database, allowedSources: eligible, terms: criteria.terms, isCancelled: { cancellation.isCancelled })
+                    let existing = Set(found.map(\.path))
+                    found.append(contentsOf: snapshot.filter { contentHits[$0.path] != nil && !existing.contains($0.path) })
+                } catch {
+                    if cancellation.isCancelled { return }
+                    errorMessage = "正文检索不可用：" + error.localizedDescription
+                }
             }
             if let key = sortKey {
                 var comparisons = 0
@@ -793,7 +890,13 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
                 guard current == self.generation else { return }
                 if self.isDraggingResults { self.filterAfterDrag = true; return }
                 self.matches = results
+                self.snippets = contentHits.mapValues(\.snippet)
+                self.contentWarnings = contentHits.mapValues(\.warning)
+                self.displayTerms = criteria.terms
+                self.contentError = errorMessage
+                self.showSourceSummary()
                 self.table.reloadData()
+                self.table.noteHeightOfRows(withIndexesChanged: IndexSet(integersIn: 0..<results.count))
                 let selectedRows = IndexSet(results.indices.filter { selected.contains(results[$0]) })
                 self.table.selectRowIndexes(selectedRows, byExtendingSelection: false)
                 if !results.isEmpty { self.table.scrollRowToVisible(0) }
@@ -805,11 +908,10 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
         }
     }
     func showSourceSummary() {
-        guard !indexIsRunning, !sourceSummaries.isEmpty else { return }
         let disabled = SharedSources.readDisabled(in: data)
         let mounted = Set(SharedSources.mounted().map(\.id))
         var details = [String]()
-        progress.stringValue = sourceSummaries.compactMap { source -> String? in
+        let summary = sourceSummaries.compactMap { source -> String? in
             let id = source["id"] as? String ?? ""
             guard !disabled.contains(id) else { return nil }
             let name = source["name"] as? String ?? "本地"
@@ -820,10 +922,42 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
             details.append(name + " · 最近刷新：" + (source["updated"] as? String ?? "尚未建立") + (warning.map { " · " + $0 } ?? ""))
             return "\(name) \(count) 项\(state)"
         }.joined(separator: " · ")
-        progress.toolTip = details.joined(separator: "\n")
+        var notices = [String]()
+        if let raw = try? Data(contentsOf: data.appendingPathComponent("content-status.json")),
+           let status = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+           let state = status["state"] as? String {
+            if state == "running" {
+                notices.append("正文刷新中：已处理 \(status["processed"] as? Int ?? 0) 项")
+            } else if state == "error" {
+                notices.append("正文刷新失败：" + (status["error"] as? String ?? "未知错误"))
+            } else if state == "warning" {
+                notices.append("正文刷新有异常：\(status["failed"] as? Int ?? 0) 项")
+            }
+        }
+        if let error = contentError { notices.append(error) }
+        if indexIsRunning && !scannerProgress.isEmpty { notices.append(scannerProgress) }
+        if !summary.isEmpty { notices.append(summary) }
+        progress.stringValue = notices.joined(separator: " · ")
+        progress.toolTip = (notices + details).joined(separator: "\n")
     }
     func poll() {
+        let db = data.appendingPathComponent("content.sqlite3")
+        let dbFiles = [db.path, db.path + "-wal"]
+        let dbKey = dbFiles.map { path -> String in
+            let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+            let modified = (attrs?[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? 0
+            return "\(modified):\(attrs?[.size] as? NSNumber ?? 0)"
+        }.joined(separator: "|")
+        let contentStatusURL = data.appendingPathComponent("content-status.json")
+        let contentStatusData = try? Data(contentsOf: contentStatusURL)
+        let contentStatus = contentStatusData.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+        let contentIsRunning = contentStatus?["state"] as? String == "running"
+        let contentSearchEnabled = contentControl.state == .on && !search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if contentRefreshTracker.shouldRefresh(key: dbKey, isRunning: contentIsRunning, searchEnabled: contentSearchEnabled) {
+            filter()
+        }
         indexIsRunning = false
+        scannerProgress = ""
         if let raw = try? Data(contentsOf: data.appendingPathComponent("status.json")), let obj = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any] {
             var message = obj["message"] as? String ?? ""
             if obj["state"] as? String == "running" {
@@ -831,7 +965,7 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
                 message += " 已收录 \(obj["count"] as? Int ?? 0) 项。"
                 if Date().timeIntervalSince1970 - (obj["updated"] as? Double ?? 0) > 120 { message += " 暂无新进度，可能正在等待网络。" }
             }
-            progress.stringValue = message
+            scannerProgress = message
         }
         showSourceSummary()
         guard !loading else { return }
@@ -849,11 +983,12 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
             let attributes = obj?["metadata"] as? [String: [String: Any]] ?? [:]
             let sources = obj?["sources"] as? [[String: Any]] ?? []
             var sourceMap = [String: String]()
+            var sourceIDs = [String: String]()
             let disabled = SharedSources.readDisabled(in: self.data)
             var allowed = Set<String>()
             for source in sources where !disabled.contains(source["id"] as? String ?? "") {
                 let name = source["name"] as? String ?? "本地"
-                for path in source["paths"] as? [String] ?? [] { sourceMap[path] = name; allowed.insert(path) }
+                for path in source["paths"] as? [String] ?? [] { sourceMap[path] = name; sourceIDs[path] = source["id"] as? String ?? ""; allowed.insert(path) }
             }
             let list = allPaths.filter { allowed.contains($0) }
             let prepared = list.map { SearchEntry(path: $0, metadata: attributes[$0] ?? [:], source: sourceMap[$0] ?? "本地") }
@@ -865,6 +1000,7 @@ final class App: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTable
                     self.entries = prepared
                     self.metadata = attributes
                     self.sourceByPath = sourceMap
+                    self.sourceIDByPath = sourceIDs
                     self.sourceSummaries = sources.map { source in
                         var summary = source
                         summary["count"] = (source["paths"] as? [String] ?? []).count

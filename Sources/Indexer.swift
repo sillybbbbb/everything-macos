@@ -3,6 +3,11 @@ import Darwin
 import CryptoKit
 
 let fm = FileManager.default
+if CommandLine.arguments.contains("--content-mounts") {
+    let pairs = SharedSources.mounted().map { [$0.root, $0.id] }
+    if let bytes = try? JSONSerialization.data(withJSONObject: pairs), let text = String(data: bytes, encoding: .utf8) { print(text) }
+    exit(0)
+}
 #if TESTING
 let data = URL(fileURLWithPath: ProcessInfo.processInfo.environment["EVERYTHING_TEST_DATA"]!)
 #else
@@ -11,7 +16,7 @@ let data = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Applic
 try fm.createDirectory(at: data, withIntermediateDirectories: true)
 let lock = open(data.appendingPathComponent("refresh.lock").path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
 guard lock >= 0, flock(lock, LOCK_EX | LOCK_NB) == 0 else { exit(0) }
-defer { flock(lock, LOCK_UN); close(lock) }
+
 func save(_ name: String, _ object: Any) throws {
     let bytes = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     try bytes.write(to: data.appendingPathComponent(name), options: .atomic)
@@ -65,7 +70,7 @@ func publish(_ sources: [[String:Any]]) throws {
         for path in source["paths"] as? [String] ?? [] where seen.insert(path).inserted { paths.append(path) }
         for (path, value) in source["metadata"] as? [String:Any] ?? [:] { metadata[path] = value }
     }
-    try save("index.json", ["sources":sources,"paths":paths,"metadata":metadata,"count":paths.count,"updated":ISO8601DateFormatter().string(from: Date())])
+    try save("index.json", ["sources":sources,"paths":paths,"metadata":metadata,"count":paths.count,"updated":ISO8601DateFormatter().string(from: Date()),"generation":UUID().uuidString])
 }
 for (position, source) in sources.enumerated() {
     let sourceStarted = Date()
@@ -129,3 +134,25 @@ for (position, source) in sources.enumerated() {
 try save("errors.json", allErrors)
 let counts = results.filter { !disabled.contains($0["id"] as? String ?? "") }.map { "\($0["name"] ?? "") \(($0["paths"] as? [String] ?? []).count) 项" }.joined(separator:" · ")
 status(warnings.isEmpty ? "ready" : "warning", counts + (warnings.isEmpty ? "" : " · " + warnings.joined(separator:"；")))
+
+// Release the filename index lock before starting the independently locked content refresh.
+flock(lock, LOCK_UN); close(lock)
+#if !TESTING
+let script = Bundle.main.resourceURL?.appendingPathComponent("content/ContentIndex.py")
+if let script = script, fm.fileExists(atPath: script.path) {
+    let candidates = ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
+    if let python = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) {
+        let task = Process(); task.executableURL = URL(fileURLWithPath: python)
+        task.arguments = [script.path, data.path, CommandLine.arguments[0]]
+        do {
+            try task.run(); task.waitUntilExit()
+            if task.terminationStatus != 0 { try? save("content-status.json", ["state":"error", "error":"Python 3 无法运行正文索引（退出码 \(task.terminationStatus)）", "updated":Date().timeIntervalSince1970]) }
+        }
+        catch { try? save("content-status.json", ["state":"error", "error":"无法启动正文索引：\(error.localizedDescription)", "updated":Date().timeIntervalSince1970]) }
+    } else {
+        try? save("content-status.json", ["state":"error", "error":"未找到 Python 3，无法刷新正文索引", "updated":Date().timeIntervalSince1970])
+    }
+} else {
+    try? save("content-status.json", ["state":"error", "error":"缺少正文索引程序", "updated":Date().timeIntervalSince1970])
+}
+#endif
