@@ -2,6 +2,7 @@ import Cocoa
 import Quartz
 import Darwin
 import Carbon
+import CoreServices
 
 final class PinyinConverter {
     private var cache = [UInt32: (full: String, initial: Character)]()
@@ -493,6 +494,126 @@ enum GlassIntensity: String, CaseIterable {
     }
 }
 
+struct LocalIndexDelta {
+    var removedPaths = Set<String>()
+    var removedSubtrees = Set<String>()
+    var upsertedEntries = [SearchEntry]()
+    var upsertedMetadata = [String: IndexedFileMetadata]()
+    var changedDocPaths = Set<String>()
+    var deletedDocPaths = Set<String>()
+    var requiresFullRefresh = false
+    var isEmpty: Bool {
+        !requiresFullRefresh && removedPaths.isEmpty && removedSubtrees.isEmpty && upsertedEntries.isEmpty
+    }
+    mutating func merge(_ other: LocalIndexDelta) {
+        if other.requiresFullRefresh { requiresFullRefresh = true }
+        for p in other.removedPaths {
+            removedPaths.insert(p)
+            upsertedMetadata.removeValue(forKey: p)
+            changedDocPaths.remove(p)
+            deletedDocPaths.insert(p)
+        }
+        for sub in other.removedSubtrees {
+            removedSubtrees.insert(sub)
+            for key in Array(upsertedMetadata.keys) where key == sub || key.hasPrefix(sub + "/") {
+                upsertedMetadata.removeValue(forKey: key)
+            }
+            for doc in Array(changedDocPaths) where doc == sub || doc.hasPrefix(sub + "/") {
+                changedDocPaths.remove(doc)
+            }
+        }
+        if !other.removedPaths.isEmpty || !other.removedSubtrees.isEmpty || !other.upsertedEntries.isEmpty {
+            let incomingPaths = Set(other.upsertedEntries.map(\.path))
+            upsertedEntries.removeAll { entry in
+                incomingPaths.contains(entry.path)
+                    || LocalIndexPatcher.matchesRemoval(entry.path, removedPaths: other.removedPaths, removedSubtrees: other.removedSubtrees)
+            }
+        }
+        for entry in other.upsertedEntries {
+            removedPaths.remove(entry.path)
+            deletedDocPaths.remove(entry.path)
+            upsertedEntries.append(entry)
+        }
+        for (p, meta) in other.upsertedMetadata {
+            upsertedMetadata[p] = meta
+        }
+        for doc in other.deletedDocPaths {
+            changedDocPaths.remove(doc)
+            deletedDocPaths.insert(doc)
+        }
+        for doc in other.changedDocPaths {
+            deletedDocPaths.remove(doc)
+            changedDocPaths.insert(doc)
+        }
+    }
+}
+
+enum LocalIndexPatcher {
+    static func matchesRemoval(_ path: String, removedPaths: Set<String>, removedSubtrees: Set<String>) -> Bool {
+        if removedPaths.contains(path) { return true }
+        for prefix in removedSubtrees {
+            if path == prefix || path.hasPrefix(prefix + "/") { return true }
+        }
+        return false
+    }
+    @discardableResult
+    static func apply(
+        _ delta: LocalIndexDelta,
+        entries: inout [SearchEntry],
+        paths: inout [String],
+        metadata: inout [String: IndexedFileMetadata],
+        sourceByPath: inout [String: String],
+        sourceIDByPath: inout [String: String]
+    ) -> Int {
+        let upsertedByPath = Dictionary(delta.upsertedEntries.map { ($0.path, $0) }, uniquingKeysWith: { _, new in new })
+        let hasRemovals = !delta.removedPaths.isEmpty || !delta.removedSubtrees.isEmpty
+        if hasRemovals || !upsertedByPath.isEmpty {
+            var removedHomeKeys = [String]()
+            for key in sourceIDByPath.keys where sourceIDByPath[key] == "home" {
+                if matchesRemoval(key, removedPaths: delta.removedPaths, removedSubtrees: delta.removedSubtrees) {
+                    removedHomeKeys.append(key)
+                }
+            }
+            for key in removedHomeKeys {
+                metadata.removeValue(forKey: key)
+                sourceByPath.removeValue(forKey: key)
+                sourceIDByPath.removeValue(forKey: key)
+            }
+            for key in delta.removedPaths where sourceIDByPath[key] == nil {
+                metadata.removeValue(forKey: key)
+                sourceByPath.removeValue(forKey: key)
+            }
+            entries.removeAll { entry in
+                let isHome = (sourceIDByPath[entry.path] ?? "home") == "home" && entry.source == "本地"
+                let isHomeID = sourceIDByPath[entry.path] == "home"
+                guard isHome || isHomeID || sourceIDByPath[entry.path] == nil else { return false }
+                if upsertedByPath[entry.path] != nil { return true }
+                return matchesRemoval(entry.path, removedPaths: delta.removedPaths, removedSubtrees: delta.removedSubtrees)
+            }
+            paths.removeAll { path in
+                let sid = sourceIDByPath[path]
+                guard sid == nil || sid == "home" else { return false }
+                if upsertedByPath[path] != nil { return true }
+                return matchesRemoval(path, removedPaths: delta.removedPaths, removedSubtrees: delta.removedSubtrees)
+            }
+        }
+        for entry in delta.upsertedEntries {
+            entries.append(entry)
+            paths.append(entry.path)
+            if let meta = delta.upsertedMetadata[entry.path] {
+                metadata[entry.path] = meta
+            } else {
+                metadata[entry.path] = IndexedFileMetadata(directory: entry.kind == .folder, modified: entry.modified, size: entry.size)
+            }
+            sourceByPath[entry.path] = "本地"
+            sourceIDByPath[entry.path] = "home"
+        }
+        return entries.reduce(0) { count, entry in
+            count + (sourceIDByPath[entry.path] == "home" ? 1 : 0)
+        }
+    }
+}
+
 final class GlobalShortcut {
     var action: (() -> Void)?
     var keyCode: UInt32 = 49
@@ -546,6 +667,215 @@ final class GlobalShortcut {
         return noErr
     }
     deinit { pause(); if let handler = handler { RemoveEventHandler(handler) } }
+}
+
+final class LocalFSEventsWatcher {
+    let home: String
+    private let homeMount: String
+    private var stream: FSEventStreamRef?
+    private let eventQueue = DispatchQueue(label: "org.everythingmac.fsevents", qos: .utility)
+    private var pendingEvents = [String: FSEventStreamEventFlags]()
+    private var needsFullRefresh = false
+    private var debounceWorkItem: DispatchWorkItem?
+    private let onDelta: (LocalIndexDelta) -> Void
+
+    init(home: String, onDelta: @escaping (LocalIndexDelta) -> Void) {
+        let normalized = (home.count > 1 && home.hasSuffix("/")) ? String(home.dropLast()) : home
+        self.home = normalized
+        var fs = statfs()
+        self.homeMount = statfs(normalized, &fs) == 0 ? SharedSources.cstring(fs.f_mntonname) : ""
+        self.onDelta = onDelta
+    }
+
+    func start() {
+        stop()
+        var context = FSEventStreamContext(
+            version: 0,
+            info: Unmanaged.passUnretained(self).toOpaque(),
+            retain: nil,
+            release: nil,
+            copyDescription: nil
+        )
+        let flags = FSEventStreamCreateFlags(
+            kFSEventStreamCreateFlagUseCFTypes
+                | kFSEventStreamCreateFlagFileEvents
+                | kFSEventStreamCreateFlagNoDefer
+        )
+        let callback: FSEventStreamCallback = { _, info, numEvents, eventPaths, eventFlags, _ in
+            guard let info = info, numEvents > 0 else { return }
+            let watcher = Unmanaged<LocalFSEventsWatcher>.fromOpaque(info).takeUnretainedValue()
+            let cfPaths = Unmanaged<CFArray>.fromOpaque(eventPaths).takeUnretainedValue()
+            guard let pathStrings = cfPaths as? [String] else { return }
+            let flagsBuffer = UnsafeBufferPointer(start: eventFlags, count: numEvents)
+            watcher.handleRawEvents(paths: pathStrings, flags: flagsBuffer)
+        }
+        guard let created = FSEventStreamCreate(
+            nil,
+            callback,
+            &context,
+            [home] as CFArray,
+            FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+            1.0,
+            flags
+        ) else { return }
+        let exclusions = LocalIndexPolicy.excludedRelativePaths.map { home + "/" + $0 } as CFArray
+        FSEventStreamSetExclusionPaths(created, exclusions)
+        FSEventStreamSetDispatchQueue(created, eventQueue)
+        FSEventStreamStart(created)
+        stream = created
+    }
+
+    func stop() {
+        debounceWorkItem?.cancel()
+        debounceWorkItem = nil
+        if let active = stream {
+            FSEventStreamStop(active)
+            FSEventStreamInvalidate(active)
+            FSEventStreamRelease(active)
+            stream = nil
+        }
+    }
+
+    deinit {
+        stop()
+    }
+
+    private func handleRawEvents(paths: [String], flags: UnsafeBufferPointer<FSEventStreamEventFlags>) {
+        var addedAny = false
+        for i in 0..<min(paths.count, flags.count) {
+            var path = paths[i]
+            while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
+            let flag = flags[i]
+            if (flag & FSEventStreamEventFlags(kFSEventStreamEventFlagMustScanSubDirs)) != 0 && path == home {
+                needsFullRefresh = true
+                addedAny = true
+                continue
+            }
+            if LocalIndexPolicy.shouldExcludeLocalPath(path, home: home) { continue }
+            pendingEvents[path, default: 0] |= flag
+            addedAny = true
+        }
+        guard addedAny else { return }
+        debounceWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.flushPendingEvents()
+        }
+        debounceWorkItem = work
+        eventQueue.asyncAfter(deadline: .now() + 2.0, execute: work)
+    }
+
+    private func flushPendingEvents() {
+        let events = pendingEvents
+        let full = needsFullRefresh
+        pendingEvents.removeAll()
+        needsFullRefresh = false
+        debounceWorkItem = nil
+
+        var delta = LocalIndexDelta()
+        if full {
+            delta.requiresFullRefresh = true
+            onDelta(delta)
+            return
+        }
+        guard !events.isEmpty else { return }
+
+        let pinyin = PinyinConverter()
+        let fm = FileManager.default
+        let sortedPaths = events.keys.sorted { $0.count < $1.count }
+        var rescannedDirs = Set<String>()
+        var upsertedMap = [String: SearchEntry]()
+        let dirRescanMask = FSEventStreamEventFlags(
+            kFSEventStreamEventFlagItemCreated
+                | kFSEventStreamEventFlagItemRenamed
+                | kFSEventStreamEventFlagMustScanSubDirs
+                | kFSEventStreamEventFlagRootChanged
+        )
+
+        func isCoveredByRescan(_ path: String) -> Bool {
+            for dir in rescannedDirs {
+                if path == dir || path.hasPrefix(dir + "/") { return true }
+            }
+            return false
+        }
+
+        func appendStat(_ url: URL, path: String) -> (isDir: Bool, entry: SearchEntry, meta: IndexedFileMetadata)? {
+            guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey]) else {
+                return nil
+            }
+            let isDir = values.isDirectory == true && values.isSymbolicLink != true
+            let meta = IndexedFileMetadata(
+                directory: isDir,
+                modified: values.contentModificationDate?.timeIntervalSince1970,
+                size: isDir ? nil : values.fileSize.map(Double.init)
+            )
+            let entry = SearchEntry(path: path, meta: meta, source: "本地", pinyin: pinyin)
+            return (isDir, entry, meta)
+        }
+
+        func scanSubtree(_ rootDir: String) {
+            var pending = [rootDir]
+            while !pending.isEmpty {
+                let dir = pending.removeLast()
+                guard let children = try? fm.contentsOfDirectory(
+                    at: URL(fileURLWithPath: dir),
+                    includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileSizeKey],
+                    options: []
+                ) else { continue }
+                for child in children {
+                    let childPath = child.path
+                    let item = child.lastPathComponent
+                    if LocalIndexPolicy.isIgnoredName(item) || LocalIndexPolicy.cacheNames.contains(item) { continue }
+                    if LocalIndexPolicy.shouldExcludeLocalPath(childPath, home: home) { continue }
+                    guard let info = appendStat(child, path: childPath) else { continue }
+                    upsertedMap[childPath] = info.entry
+                    delta.upsertedMetadata[childPath] = info.meta
+                    if !info.isDir && LocalIndexPolicy.isContentIndexableFile(childPath) {
+                        delta.changedDocPaths.insert(childPath)
+                    }
+                    if info.isDir && !LocalIndexPolicy.isPackageName(item) {
+                        var fs = statfs()
+                        if homeMount.isEmpty || (statfs(childPath, &fs) == 0 && SharedSources.cstring(fs.f_mntonname) == homeMount) {
+                            pending.append(childPath)
+                        }
+                    }
+                }
+            }
+        }
+
+        for path in sortedPaths {
+            if isCoveredByRescan(path) { continue }
+            var st = stat()
+            if lstat(path, &st) != 0 {
+                delta.removedPaths.insert(path)
+                delta.removedSubtrees.insert(path)
+                delta.deletedDocPaths.insert(path)
+                continue
+            }
+            let url = URL(fileURLWithPath: path)
+            guard let info = appendStat(url, path: path) else { continue }
+            upsertedMap[path] = info.entry
+            delta.upsertedMetadata[path] = info.meta
+            if !info.isDir && LocalIndexPolicy.isContentIndexableFile(path) {
+                delta.changedDocPaths.insert(path)
+            }
+            let flag = events[path] ?? 0
+            if info.isDir
+                && !LocalIndexPolicy.isPackageName((path as NSString).lastPathComponent)
+                && (flag & dirRescanMask) != 0 {
+                var fs = statfs()
+                if homeMount.isEmpty || (statfs(path, &fs) == 0 && SharedSources.cstring(fs.f_mntonname) == homeMount) {
+                    delta.removedSubtrees.insert(path)
+                    rescannedDirs.insert(path)
+                    scanSubtree(path)
+                }
+            }
+        }
+
+        delta.upsertedEntries = Array(upsertedMap.values)
+        if !delta.isEmpty {
+            onDelta(delta)
+        }
+    }
 }
 
 final class SettingsRows: NSStackView { override var isFlipped: Bool { true } }
@@ -1416,6 +1746,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewD
     var activeSearch: SearchCancellation?
     var metadata = [String: IndexedFileMetadata]()
     var indexLoadGeneration = 0
+    var localWatcher: LocalFSEventsWatcher?
+    let diskPersistQueue = DispatchQueue(label: "org.everythingmac.indexpersist", qos: .utility)
+    var pendingDiskDelta = LocalIndexDelta()
+    var diskPersistWorkItem: DispatchWorkItem?
+    var pendingContentUpserts = Set<String>()
+    var pendingContentDeletes = Set<String>()
+    var pendingContentDeletePrefixes = Set<String>()
+    var contentUpdateProcess: Process?
+    var contentUpdateWorkItem: DispatchWorkItem?
     var sourceByPath = [String: String]()
     var sourceIDByPath = [String: String]()
     var sourceSummaries = [[String: Any]]()
@@ -1906,6 +2245,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewD
         let index = data.appendingPathComponent("index.json")
         let modified = (try? index.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
         #if !TESTING_UI
+        localWatcher = LocalFSEventsWatcher(home: homePath) { [weak self] delta in
+            DispatchQueue.main.async { self?.applyLocalDelta(delta) }
+        }
+        localWatcher?.start()
         if modified == nil || Date().timeIntervalSince(modified!) > 86400 { refreshIndex() }
         #endif
     }
@@ -2017,6 +2360,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewD
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationWillTerminate(_ notification: Notification) {
+        localWatcher?.stop()
+        diskPersistWorkItem?.cancel()
+        contentUpdateWorkItem?.cancel()
         searchDebounceTimer?.invalidate()
         searchDebounceTimer = nil
         if let monitor = clickMonitor {
@@ -2557,16 +2903,22 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewD
                     self.filter()
                     DispatchQueue.global(qos: .utility).async {
                         let pinyin = PinyinConverter()
-                        var enriched = prepared
-                        for i in enriched.indices {
-                            let py = pinyin.convert(enriched[i].name)
-                            enriched[i].pinyinFull = py.full
-                            enriched[i].pinyinInitials = py.initials
+                        var pyByPath = [String: (String, String)]()
+                        pyByPath.reserveCapacity(prepared.count / 2)
+                        for entry in prepared {
+                            let py = pinyin.convert(entry.name)
+                            if !py.full.isEmpty || !py.initials.isEmpty {
+                                pyByPath[entry.path] = py
+                            }
                         }
                         DispatchQueue.main.async {
                             guard self.indexLoadGeneration == loadGen else { return }
-                            let validPaths = self.sourceByPath
-                            self.entries = enriched.filter { validPaths[$0.path] != nil }
+                            for i in self.entries.indices where self.entries[i].pinyinFull.isEmpty {
+                                if let py = pyByPath[self.entries[i].path] {
+                                    self.entries[i].pinyinFull = py.0
+                                    self.entries[i].pinyinInitials = py.1
+                                }
+                            }
                             if self.hasActiveQuery { self.filter() }
                         }
                     }
@@ -2575,6 +2927,198 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewD
         }
     }
     var lastKey = ""
+    func applyLocalDelta(_ delta: LocalIndexDelta) {
+        if delta.requiresFullRefresh {
+            refreshIndex()
+            return
+        }
+        guard !delta.isEmpty, !lastKey.isEmpty, !SharedSources.readDisabled(in: data).contains("home") else { return }
+        let newHomeCount = LocalIndexPatcher.apply(
+            delta,
+            entries: &entries,
+            paths: &paths,
+            metadata: &metadata,
+            sourceByPath: &sourceByPath,
+            sourceIDByPath: &sourceIDByPath
+        )
+        if let idx = sourceSummaries.firstIndex(where: { ($0["id"] as? String) == "home" }) {
+            sourceSummaries[idx]["count"] = newHomeCount
+        }
+        showSourceSummary()
+        filter()
+        scheduleLocalDiskPersist(delta)
+        scheduleLocalContentUpdate(delta)
+    }
+
+    private func scheduleLocalDiskPersist(_ delta: LocalIndexDelta) {
+        pendingDiskDelta.merge(delta)
+        diskPersistWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            let batch = self.pendingDiskDelta
+            guard !batch.isEmpty else { return }
+            self.pendingDiskDelta = LocalIndexDelta()
+            let expectedKey = self.lastKey
+            let dataDir = self.data
+            self.diskPersistQueue.async {
+                let lockURL = dataDir.appendingPathComponent("refresh.lock")
+                let fd = open(lockURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+                guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                    if fd >= 0 { close(fd) }
+                    return
+                }
+                defer { flock(fd, LOCK_UN); close(fd) }
+
+                let indexURL = dataDir.appendingPathComponent("index.json")
+                guard let raw = try? Data(contentsOf: indexURL),
+                      var obj = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+                      var sources = obj["sources"] as? [[String: Any]],
+                      let homeIdx = sources.firstIndex(where: { ($0["id"] as? String) == "home" }) else { return }
+
+                var homeSource = sources[homeIdx]
+                var homePaths = homeSource["paths"] as? [String] ?? []
+                var homeMeta = homeSource["metadata"] as? [String: Any] ?? [:]
+
+                if !batch.removedPaths.isEmpty || !batch.removedSubtrees.isEmpty {
+                    homePaths.removeAll { LocalIndexPatcher.matchesRemoval($0, removedPaths: batch.removedPaths, removedSubtrees: batch.removedSubtrees) }
+                    for key in Array(homeMeta.keys) where LocalIndexPatcher.matchesRemoval(key, removedPaths: batch.removedPaths, removedSubtrees: batch.removedSubtrees) {
+                        homeMeta.removeValue(forKey: key)
+                    }
+                }
+                var existingSet = Set(homePaths)
+                for entry in batch.upsertedEntries {
+                    if !existingSet.contains(entry.path) {
+                        homePaths.append(entry.path)
+                        existingSet.insert(entry.path)
+                    }
+                    let meta = batch.upsertedMetadata[entry.path]
+                        ?? IndexedFileMetadata(directory: entry.kind == .folder, modified: entry.modified, size: entry.size)
+                    var dict: [String: Any] = ["directory": meta.directory == true]
+                    if let mod = meta.modified { dict["modified"] = mod }
+                    if meta.directory != true, let sz = meta.size { dict["size"] = Int64(sz) }
+                    homeMeta[entry.path] = dict
+                }
+                let nowISO = ISO8601DateFormatter().string(from: Date())
+                homeSource["paths"] = homePaths
+                homeSource["metadata"] = homeMeta
+                homeSource["updated"] = nowISO
+                sources[homeIdx] = homeSource
+
+                var allPaths = [String]()
+                var seen = Set<String>()
+                var allMeta = [String: Any]()
+                for source in sources {
+                    for path in source["paths"] as? [String] ?? [] where seen.insert(path).inserted {
+                        allPaths.append(path)
+                    }
+                    for (path, val) in source["metadata"] as? [String: Any] ?? [:] {
+                        allMeta[path] = val
+                    }
+                }
+                obj["sources"] = sources
+                obj["paths"] = allPaths
+                obj["metadata"] = allMeta
+                obj["count"] = allPaths.count
+                obj["updated"] = nowISO
+                obj["generation"] = UUID().uuidString
+
+                guard let encoded = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+                      (try? encoded.write(to: indexURL, options: .atomic)) != nil,
+                      let modified = (try? indexURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { return }
+                let newKey = String(modified.timeIntervalSince1970)
+                DispatchQueue.main.async {
+                    if self.lastKey == expectedKey {
+                        self.lastKey = newKey
+                    }
+                }
+            }
+        }
+        diskPersistWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: work)
+    }
+
+    private func scheduleLocalContentUpdate(_ delta: LocalIndexDelta) {
+        let hasContentChanges = !delta.changedDocPaths.isEmpty
+            || !delta.deletedDocPaths.isEmpty
+            || !delta.removedSubtrees.isEmpty
+        guard hasContentChanges else { return }
+
+        for p in delta.removedPaths { pendingContentUpserts.remove(p) }
+        for sub in delta.removedSubtrees {
+            for p in Array(pendingContentUpserts) where p == sub || p.hasPrefix(sub + "/") {
+                pendingContentUpserts.remove(p)
+            }
+            pendingContentDeletePrefixes.insert(sub)
+        }
+        for p in delta.deletedDocPaths {
+            pendingContentUpserts.remove(p)
+            pendingContentDeletes.insert(p)
+        }
+        for p in delta.changedDocPaths {
+            pendingContentDeletes.remove(p)
+            pendingContentUpserts.insert(p)
+        }
+
+        triggerContentUpdateDebounced()
+    }
+
+    private func triggerContentUpdateDebounced() {
+        contentUpdateWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.runPendingContentUpdate()
+        }
+        contentUpdateWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
+    }
+
+    private func runPendingContentUpdate() {
+        guard contentUpdateProcess?.isRunning != true else {
+            triggerContentUpdateDebounced()
+            return
+        }
+        guard !pendingContentUpserts.isEmpty || !pendingContentDeletes.isEmpty || !pendingContentDeletePrefixes.isEmpty else { return }
+        guard let script = Bundle.main.resourceURL?.appendingPathComponent("content/ContentIndex.py"),
+              FileManager.default.fileExists(atPath: script.path),
+              let helper = Bundle.main.resourceURL?.appendingPathComponent("Indexer"),
+              FileManager.default.isExecutableFile(atPath: helper.path) else { return }
+        let candidates = ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
+        guard let python = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return }
+
+        let payload: [String: [String]] = [
+            "upsert": Array(pendingContentUpserts),
+            "delete": Array(pendingContentDeletes),
+            "delete_prefixes": Array(pendingContentDeletePrefixes)
+        ]
+        pendingContentUpserts.removeAll()
+        pendingContentDeletes.removeAll()
+        pendingContentDeletePrefixes.removeAll()
+
+        guard let payloadBytes = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: python)
+        p.arguments = [script.path, "--update-paths", data.path, helper.path, "-"]
+        let stdinPipe = Pipe()
+        p.standardInput = stdinPipe
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        p.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.contentUpdateProcess = nil
+                if !self.pendingContentUpserts.isEmpty || !self.pendingContentDeletes.isEmpty || !self.pendingContentDeletePrefixes.isEmpty {
+                    self.triggerContentUpdateDebounced()
+                }
+            }
+        }
+        do {
+            try p.run()
+            contentUpdateProcess = p
+            stdinPipe.fileHandleForWriting.write(payloadBytes)
+            try? stdinPipe.fileHandleForWriting.close()
+        } catch {
+            contentUpdateProcess = nil
+        }
+    }
     @objc func refreshIndex() {
         if process?.isRunning == true { return }
         let p = Process()

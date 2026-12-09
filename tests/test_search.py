@@ -67,9 +67,60 @@ precondition(PathDisplay.shorten("/Users/demo", home: "/Users/demo") == "~")
 precondition(PathDisplay.shorten("/Users/demo/Docs/a.txt", home: "/Users/demo") == "~/Docs/a.txt")
 precondition(PathDisplay.shorten("/Users/demo2/Docs", home: "/Users/demo") == "/Users/demo2/Docs")
 precondition(PathDisplay.shorten("/Volumes/share/a", home: "/Users/demo") == "/Volumes/share/a")
+precondition(LocalIndexPolicy.shouldExcludeLocalPath("/Users/demo/Library/Caches/a", home: "/Users/demo"))
+precondition(LocalIndexPolicy.shouldExcludeLocalPath("/Users/demo/.Trash/x.txt", home: "/Users/demo"))
+precondition(LocalIndexPolicy.shouldExcludeLocalPath("/Users/demo/proj/node_modules/a.js", home: "/Users/demo"))
+precondition(LocalIndexPolicy.shouldExcludeLocalPath("/Users/demo/proj/.git/HEAD", home: "/Users/demo"))
+precondition(LocalIndexPolicy.shouldExcludeLocalPath("/Users/demo/a/.DS_Store", home: "/Users/demo"))
+precondition(LocalIndexPolicy.shouldExcludeLocalPath("/Users/demo/a/._bar", home: "/Users/demo"))
+precondition(LocalIndexPolicy.shouldExcludeLocalPath("/Users/demo/Demo.app/Contents/MacOS/Demo", home: "/Users/demo"))
+precondition(!LocalIndexPolicy.shouldExcludeLocalPath("/Users/demo/Demo.app", home: "/Users/demo"))
+precondition(!LocalIndexPolicy.shouldExcludeLocalPath("/Users/demo/Documents/合同.docx", home: "/Users/demo"))
+
+let py = PinyinConverter()
+var entries: [SearchEntry] = [
+    SearchEntry(path: "/Users/demo/dir/a.txt", metadata: ["modified": 1, "size": 10], source: "本地", pinyin: py),
+    SearchEntry(path: "/Users/demo/dir/sub/b.txt", metadata: ["modified": 2, "size": 20], source: "本地", pinyin: py),
+    SearchEntry(path: "/Users/demo/dir2/keep.txt", metadata: ["modified": 3, "size": 30], source: "本地", pinyin: py),
+    SearchEntry(path: "/Volumes/share/remote.txt", metadata: ["modified": 4, "size": 40], source: "share", pinyin: py)
+]
+var paths = entries.map(\.path)
+var metadata: [String: IndexedFileMetadata] = [
+    "/Users/demo/dir/a.txt": IndexedFileMetadata(directory: false, modified: 1, size: 10),
+    "/Users/demo/dir/sub/b.txt": IndexedFileMetadata(directory: false, modified: 2, size: 20),
+    "/Users/demo/dir2/keep.txt": IndexedFileMetadata(directory: false, modified: 3, size: 30),
+    "/Volumes/share/remote.txt": IndexedFileMetadata(directory: false, modified: 4, size: 40)
+]
+var sourceByPath: [String: String] = [
+    "/Users/demo/dir/a.txt": "本地",
+    "/Users/demo/dir/sub/b.txt": "本地",
+    "/Users/demo/dir2/keep.txt": "本地",
+    "/Volumes/share/remote.txt": "share"
+]
+var sourceIDByPath: [String: String] = [
+    "/Users/demo/dir/a.txt": "home",
+    "/Users/demo/dir/sub/b.txt": "home",
+    "/Users/demo/dir2/keep.txt": "home",
+    "/Volumes/share/remote.txt": "share1"
+]
+var createDelta = LocalIndexDelta()
+let newEntry = SearchEntry(path: "/Users/demo/新文件.txt", metadata: ["modified": 5, "size": 50], source: "本地", pinyin: py)
+createDelta.upsertedEntries = [newEntry]
+createDelta.upsertedMetadata[newEntry.path] = IndexedFileMetadata(directory: false, modified: 5, size: 50)
+let count1 = LocalIndexPatcher.apply(createDelta, entries: &entries, paths: &paths, metadata: &metadata, sourceByPath: &sourceByPath, sourceIDByPath: &sourceIDByPath)
+precondition(count1 == 4)
+precondition(entries.contains { $0.path == "/Users/demo/新文件.txt" && SearchCriteria(query: "xwj", scope: "", kind: .all).includes($0) })
+
+var deleteDirDelta = LocalIndexDelta()
+deleteDirDelta.removedSubtrees.insert("/Users/demo/dir")
+let count2 = LocalIndexPatcher.apply(deleteDirDelta, entries: &entries, paths: &paths, metadata: &metadata, sourceByPath: &sourceByPath, sourceIDByPath: &sourceIDByPath)
+precondition(count2 == 2)
+precondition(!entries.contains { $0.path.hasPrefix("/Users/demo/dir/") })
+precondition(entries.contains { $0.path == "/Users/demo/dir2/keep.txt" })
+precondition(entries.contains { $0.path == "/Volumes/share/remote.txt" })
 print("search and sorting checks passed")
 '''
 with tempfile.TemporaryDirectory(dir='/private/tmp') as temp:
     p = pathlib.Path(temp); (p / 'main.swift').write_text(source + checks)
-    subprocess.run(['swiftc', '-module-cache-path', str(p / 'cache'), str(p / 'main.swift'), '-o', str(p / 'test'), '-framework', 'Cocoa', '-framework', 'Quartz', '-framework', 'Carbon'], check=True)
+    subprocess.run(['swiftc', '-module-cache-path', str(p / 'cache'), str(root / 'Sources/SharedSources.swift'), str(p / 'main.swift'), '-o', str(p / 'test'), '-framework', 'Cocoa', '-framework', 'Quartz', '-framework', 'Carbon', '-framework', 'CoreServices'], check=True)
     subprocess.run([str(p / 'test')], check=True)

@@ -49,3 +49,53 @@ enum SharedSources {
         return result.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 }
+
+enum LocalIndexPolicy {
+    static let cacheNames: Set<String> = [
+        ".cache", "Caches", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+        ".npm", ".pnpm-store", "node_modules", ".git", ".venv", "venv", ".build",
+        "DerivedData", ".gradle", ".tox", ".eggs", ".next", ".nuxt"
+    ]
+    static let excludedRelativePaths: [String] = [
+        "Library", ".Trash", ".codex/plugins/cache", ".codex/tmp", ".swiftpm/cache"
+    ]
+    static let packageExtensions: Set<String> = [
+        "app", "framework", "bundle", "photoslibrary", "photolibrary", "musiclibrary", "pvm"
+    ]
+    static let contentExtensions: Set<String> = [
+        "doc", "docx", "wps", "xls", "xlsx", "et", "pdf", "pptx", "ppt", "dps", "txt", "md", "markdown"
+    ]
+
+    static func isIgnoredName(_ name: String) -> Bool {
+        name == ".DS_Store" || name.hasPrefix("._")
+    }
+
+    static func isPackageName(_ name: String) -> Bool {
+        let ext = (name as NSString).pathExtension.lowercased()
+        return !ext.isEmpty && packageExtensions.contains(ext)
+    }
+
+    static func isContentIndexableFile(_ path: String) -> Bool {
+        let name = (path as NSString).lastPathComponent
+        if name.hasPrefix("~$") || name.hasPrefix("._") { return false }
+        let ext = (name as NSString).pathExtension.lowercased()
+        return !ext.isEmpty && contentExtensions.contains(ext)
+    }
+
+    static func shouldExcludeLocalPath(_ path: String, home: String) -> Bool {
+        let prefix = home.hasSuffix("/") ? home : home + "/"
+        guard path.hasPrefix(prefix), path.count > prefix.count else { return true }
+        let rel = String(path.dropFirst(prefix.count))
+        for ex in excludedRelativePaths {
+            if rel == ex || rel.hasPrefix(ex + "/") { return true }
+        }
+        let parts = rel.split(separator: "/")
+        guard !parts.isEmpty else { return true }
+        for (i, partSub) in parts.enumerated() {
+            let part = String(partSub)
+            if isIgnoredName(part) || cacheNames.contains(part) { return true }
+            if i < parts.count - 1 && isPackageName(part) { return true }
+        }
+        return false
+    }
+}

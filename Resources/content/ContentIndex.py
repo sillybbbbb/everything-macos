@@ -62,6 +62,88 @@ def worker_extract(path, tools):
         raise RuntimeError(result['error'])
     return (result['text'], result['method'], result['warning'])
 
+def _escape_like(value):
+    return value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+
+def _upsert_one(c, path, sid, tools, extract, state=None, check_network=None):
+    old = c.execute('SELECT mtime_ns,size,text,error,method,warning,source_id FROM docs WHERE path=?', (path,)).fetchone()
+    start = time.monotonic()
+    try:
+        before = os.stat(path)
+        same_source = old and (old[6] == sid or (not old[6] and sid == 'home'))
+        if same_source and (not old[3]) and (old[0] == before.st_mtime_ns) and (old[1] == before.st_size):
+            if not old[6]:
+                c.execute('UPDATE docs SET source_id=? WHERE path=?', (sid, path))
+                c.commit()
+            return
+        if check_network:
+            check_network()
+        (body, method, warning) = extract(path, tools)
+        empty_allowed = method in ('直接读取 PDF (PDFKit)', '直接读取文本')
+        if not body.strip():
+            if not empty_allowed:
+                raise ValueError('未提取到文字')
+            body = ''
+            warning = (warning + '；' if warning else '') + '未包含可提取文字'
+        after = os.stat(path)
+        if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
+            raise RuntimeError('文件读取期间发生变化，将在下次刷新重试')
+        if check_network:
+            check_network()
+        c.execute('INSERT OR REPLACE INTO docs(path,mtime_ns,size,text,error,elapsed,method,warning,source_id) VALUES(?,?,?,?,?,?,?,?,?)', (path, after.st_mtime_ns, after.st_size, body, '', time.monotonic() - start, method, warning, sid))
+        c.commit()
+        if state is not None:
+            state['success'] += 1
+    except Exception as e:
+        if state is not None:
+            state['failed'] += 1
+            state['errors'].append({'path': path, 'error': str(e)[:500]})
+        if old and old[6] == sid and (not old[3]) and old[2]:
+            c.execute('UPDATE docs SET mtime_ns=-1, warning=? WHERE path=?', ('正文可能过期：' + str(e)[:300], path))
+        else:
+            c.execute('INSERT OR REPLACE INTO docs(path,mtime_ns,size,text,error,elapsed,method,warning,source_id) VALUES(?,?,?,?,?,?,?,?,?)', (path, -1, -1, '', str(e)[:500], time.monotonic() - start, '', '', sid))
+        c.commit()
+    if state is not None:
+        state['processed'] += 1
+
+def update_paths(data, upsert_paths, delete_paths, delete_prefixes, extract=worker_extract, helper=None):
+    data = Path(data)
+    data.mkdir(parents=True, exist_ok=True)
+    with open(data / 'content-refresh.lock', 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        tools = read(data / 'content-tools.json', {})
+        if not isinstance(tools, dict):
+            tools = {}
+        if helper and 'indexer' not in tools:
+            tools['indexer'] = helper
+        c = sqlite3.connect(data / 'content.sqlite3', timeout=30)
+        c.execute('PRAGMA journal_mode=WAL')
+        init(c)
+        try:
+            for path in delete_paths:
+                c.execute("DELETE FROM docs WHERE path=? AND (source_id='home' OR source_id='')", (path,))
+            for prefix in delete_prefixes:
+                clean = prefix.rstrip('/')
+                if not clean:
+                    continue
+                c.execute(
+                    "DELETE FROM docs WHERE (source_id='home' OR source_id='') AND (path=? OR path LIKE ? ESCAPE '\\')",
+                    (clean, _escape_like(clean) + '/%'),
+                )
+            c.commit()
+            for path in upsert_paths:
+                p = Path(path)
+                if p.suffix.lower() not in EXT or p.name.startswith(('~$', '._')):
+                    continue
+                if os.path.islink(path) or not os.path.isfile(path):
+                    continue
+                _upsert_one(c, path, 'home', tools, extract)
+        finally:
+            c.close()
+
 def refresh(data, mounts, extract=worker_extract, helper=None):
     data = Path(data)
     data.mkdir(parents=True, exist_ok=True)
@@ -117,43 +199,11 @@ def refresh(data, mounts, extract=worker_extract, helper=None):
                                     existing = c.execute('SELECT path FROM docs WHERE source_id=?', (sid,)).fetchall()
                                     c.executemany('DELETE FROM docs WHERE path=?', [(p,) for (p,) in existing if p not in valid])
                                     c.commit()
+                    def verify_network():
+                        if network and (root, sid) not in mounts():
+                            raise RuntimeError('共享位置连接已变化')
                     for path in paths:
-                        old = c.execute('SELECT mtime_ns,size,text,error,method,warning,source_id FROM docs WHERE path=?', (path,)).fetchone()
-                        start = time.monotonic()
-                        try:
-                            before = os.stat(path)
-                            same_source = old and (old[6] == sid or (not old[6] and sid == 'home'))
-                            if same_source and (not old[3]) and (old[0] == before.st_mtime_ns) and (old[1] == before.st_size):
-                                if not old[6]:
-                                    c.execute('UPDATE docs SET source_id=? WHERE path=?', (sid, path))
-                                    c.commit()
-                                continue
-                            if network and (root, sid) not in mounts():
-                                raise RuntimeError('共享位置连接已变化')
-                            (body, method, warning) = extract(path, tools)
-                            empty_allowed = method in ('直接读取 PDF (PDFKit)', '直接读取文本')
-                            if not body.strip():
-                                if not empty_allowed:
-                                    raise ValueError('未提取到文字')
-                                body = ''
-                                warning = (warning + '；' if warning else '') + '未包含可提取文字'
-                            after = os.stat(path)
-                            if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
-                                raise RuntimeError('文件读取期间发生变化，将在下次刷新重试')
-                            if network and (root, sid) not in mounts():
-                                raise RuntimeError('共享位置连接已变化')
-                            c.execute('INSERT OR REPLACE INTO docs(path,mtime_ns,size,text,error,elapsed,method,warning,source_id) VALUES(?,?,?,?,?,?,?,?,?)', (path, after.st_mtime_ns, after.st_size, body, '', time.monotonic() - start, method, warning, sid))
-                            c.commit()
-                            state['success'] += 1
-                        except Exception as e:
-                            state['failed'] += 1
-                            state['errors'].append({'path': path, 'error': str(e)[:500]})
-                            if old and old[6] == sid and (not old[3]) and old[2]:
-                                c.execute('UPDATE docs SET mtime_ns=-1, warning=? WHERE path=?', ('正文可能过期：' + str(e)[:300], path))
-                            else:
-                                c.execute('INSERT OR REPLACE INTO docs(path,mtime_ns,size,text,error,elapsed,method,warning,source_id) VALUES(?,?,?,?,?,?,?,?,?)', (path, -1, -1, '', str(e)[:500], time.monotonic() - start, '', '', sid))
-                            c.commit()
-                        state['processed'] += 1
+                        _upsert_one(c, path, sid, tools, extract, state=state, check_network=verify_network)
                         state['updated'] = time.time()
                         save(status, state)
                 state['state'] = 'warning' if state['failed'] else 'ready'
@@ -174,6 +224,19 @@ def main():
         except Exception as e:
             result = {'error': str(e)}
         print(json.dumps(result, ensure_ascii=False))
+        return
+    if len(sys.argv) > 4 and sys.argv[1] == '--update-paths':
+        data_dir = sys.argv[2]
+        helper = sys.argv[3]
+        raw_payload = sys.stdin.read() if sys.argv[4] == '-' else sys.argv[4]
+        payload = json.loads(raw_payload)
+        update_paths(
+            Path(data_dir),
+            payload.get('upsert', []),
+            payload.get('delete', []),
+            payload.get('delete_prefixes', []),
+            helper=helper,
+        )
         return
     data = Path(sys.argv[1])
     helper = sys.argv[2]

@@ -175,6 +175,52 @@ makePDF(path: blankPath, text: nil)
         finally:
             conn.close()
 
+    def test_update_paths_incremental(self):
+        data_dir = pathlib.Path(tempfile.mkdtemp(dir=self.base))
+        docs_dir = self.base / 'inc_docs'
+        sub_dir = docs_dir / 'sub'
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        f1 = docs_dir / 'alpha.txt'
+        f2 = sub_dir / 'beta.txt'
+        f1.write_text('初始测试正文内容', encoding='utf-8')
+        f2.write_text('子目录将被整棵删除', encoding='utf-8')
+
+        ContentIndex.update_paths(data_dir, [str(f1), str(f2)], [], [], helper=str(self.exe))
+
+        conn = sqlite3.connect(data_dir / 'content.sqlite3')
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO docs(path,mtime_ns,size,text,error,elapsed,method,warning,source_id) VALUES(?,?,?,?,?,?,?,?,?)",
+                ('/Volumes/share/remote_doc.txt', 1, 10, '共享盘保留正文内容', '', 0.1, '直接读取文本', '', 'share1'),
+            )
+            conn.commit()
+            hits = conn.execute(
+                "SELECT d.path FROM docs d JOIN docs_fts f ON d.rowid = f.rowid WHERE f.text MATCH '\"测试正文内容\"'"
+            ).fetchall()
+            self.assertEqual([r[0] for r in hits], [str(f1)])
+        finally:
+            conn.close()
+
+        f1.write_text('更新后的全新关键字内容', encoding='utf-8')
+        ContentIndex.update_paths(data_dir, [str(f1)], [], [str(sub_dir)], helper=str(self.exe))
+
+        conn = sqlite3.connect(data_dir / 'content.sqlite3')
+        try:
+            old_hits = conn.execute(
+                "SELECT d.path FROM docs d JOIN docs_fts f ON d.rowid = f.rowid WHERE f.text MATCH '\"测试正文内容\"'"
+            ).fetchall()
+            self.assertEqual(old_hits, [])
+            new_hits = conn.execute(
+                "SELECT d.path FROM docs d JOIN docs_fts f ON d.rowid = f.rowid WHERE f.text MATCH '\"全新关键字\"'"
+            ).fetchall()
+            self.assertEqual([r[0] for r in new_hits], [str(f1)])
+            sub_rows = conn.execute('SELECT path FROM docs WHERE path=?', (str(f2),)).fetchall()
+            self.assertEqual(sub_rows, [])
+            smb_rows = conn.execute('SELECT path FROM docs WHERE path=?', ('/Volumes/share/remote_doc.txt',)).fetchall()
+            self.assertEqual(smb_rows, [('/Volumes/share/remote_doc.txt',)])
+        finally:
+            conn.close()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -75,13 +75,9 @@ for old in oldSources {
     guard let root = old["root"] as? String, !sources.contains(where: { ($0["root"] as? String) == root }) else { continue }
     sources.append(["name":old["name"] ?? URL(fileURLWithPath:root).lastPathComponent,"root":root,"id":id,"network":true,"offline":true])
 }
-let cache: Set<String> = [
-    ".cache", "Caches", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-    ".npm", ".pnpm-store", "node_modules", ".git", ".venv", "venv", ".build",
-    "DerivedData", ".gradle", ".tox", ".eggs", ".next", ".nuxt"
-]
-let excludes = ["Library", ".Trash", ".codex/plugins/cache", ".codex/tmp", ".swiftpm/cache"].map { home + "/" + $0 }
-let packages: Set<String> = ["app", "framework", "bundle", "photoslibrary", "photolibrary", "musiclibrary", "pvm"]
+let cache = LocalIndexPolicy.cacheNames
+let excludes = LocalIndexPolicy.excludedRelativePaths.map { home + "/" + $0 }
+let packages = LocalIndexPolicy.packageExtensions
 var results = [[String:Any]]()
 var warnings = [String]()
 var allErrors = [[String:String]]()
@@ -109,7 +105,7 @@ for (position, source) in sources.enumerated() {
             let entries = try fm.contentsOfDirectory(at: URL(fileURLWithPath:dir), includingPropertiesForKeys: [.isDirectoryKey,.isSymbolicLinkKey,.contentModificationDateKey,.fileSizeKey], options: [])
             for entry in entries {
                 let path = entry.path, item = entry.lastPathComponent
-                if item == ".DS_Store" || item.hasPrefix("._") { continue }
+                if LocalIndexPolicy.isIgnoredName(item) { continue }
                 if !network && (cache.contains(item) || excludes.contains(path)) { continue }
                 do {
                     let values = try entry.resourceValues(forKeys: [.isDirectoryKey,.isSymbolicLinkKey,.contentModificationDateKey,.fileSizeKey])
