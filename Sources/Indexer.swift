@@ -106,7 +106,7 @@ for (position, source) in sources.enumerated() {
             for entry in entries {
                 let path = entry.path, item = entry.lastPathComponent
                 if LocalIndexPolicy.isIgnoredName(item) { continue }
-                if !network && (cache.contains(item) || excludes.contains(path)) { continue }
+                if !network && LocalIndexPolicy.shouldExcludeLocalPath(path, home: home) { continue }
                 do {
                     let values = try entry.resourceValues(forKeys: [.isDirectoryKey,.isSymbolicLinkKey,.contentModificationDateKey,.fileSizeKey])
                     let directory = values.isDirectory == true && values.isSymbolicLink != true

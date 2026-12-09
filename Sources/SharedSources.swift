@@ -59,6 +59,9 @@ enum LocalIndexPolicy {
     static let excludedRelativePaths: [String] = [
         "Library", ".Trash", ".codex/plugins/cache", ".codex/tmp", ".swiftpm/cache"
     ]
+    static let fsEventExclusionPaths: [String] = [
+        "Library", ".Trash", ".gemini", ".codex"
+    ]
     static let packageExtensions: Set<String> = [
         "app", "framework", "bundle", "photoslibrary", "photolibrary", "musiclibrary", "pvm"
     ]
@@ -86,6 +89,7 @@ enum LocalIndexPolicy {
         let prefix = home.hasSuffix("/") ? home : home + "/"
         guard path.hasPrefix(prefix), path.count > prefix.count else { return true }
         let rel = String(path.dropFirst(prefix.count))
+        if rel.hasPrefix(".") { return true }
         for ex in excludedRelativePaths {
             if rel == ex || rel.hasPrefix(ex + "/") { return true }
         }

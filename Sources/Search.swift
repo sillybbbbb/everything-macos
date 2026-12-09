@@ -283,9 +283,26 @@ enum SearchHighlight {
         }
         return merged
     }
+    private static let highlightBackground = NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0.98, green: 0.80, blue: 0.18, alpha: 0.88)
+            : NSColor.systemYellow.withAlphaComponent(0.48)
+    }
+    private static let highlightForeground = NSColor(name: nil) { appearance in
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return isDark
+            ? NSColor(srgbRed: 0.08, green: 0.08, blue: 0.08, alpha: 1.0)
+            : NSColor.labelColor
+    }
     static func attributed(_ text: String, terms: [String], font: NSFont, secondary: Bool = false) -> NSAttributedString {
         let result = NSMutableAttributedString(string: text, attributes: [.font: font, .foregroundColor: secondary ? NSColor.secondaryLabelColor : NSColor.labelColor])
-        for range in ranges(text, terms: terms) { result.addAttribute(.backgroundColor, value: NSColor.systemYellow.withAlphaComponent(0.55), range: range) }
+        for range in ranges(text, terms: terms) {
+            result.addAttributes([
+                .backgroundColor: highlightBackground,
+                .foregroundColor: highlightForeground
+            ], range: range)
+        }
         return result
     }
 }
@@ -718,7 +735,7 @@ final class LocalFSEventsWatcher {
             1.0,
             flags
         ) else { return }
-        let exclusions = LocalIndexPolicy.excludedRelativePaths.map { home + "/" + $0 } as CFArray
+        let exclusions = LocalIndexPolicy.fsEventExclusionPaths.map { home + "/" + $0 } as CFArray
         FSEventStreamSetExclusionPaths(created, exclusions)
         FSEventStreamSetDispatchQueue(created, eventQueue)
         FSEventStreamStart(created)
